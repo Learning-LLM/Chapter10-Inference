@@ -1,0 +1,3 @@
+__pycache__/
+benchmarks/traces/*.nsys-rep
+benchmarks/traces/*.sqlite

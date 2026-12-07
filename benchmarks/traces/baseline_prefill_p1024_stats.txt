@@ -1,0 +1,108 @@
+Generating SQLite file benchmarks/traces/baseline_prefill_p1024.sqlite from benchmarks/traces/baseline_prefill_p1024.nsys-rep
+Processing [benchmarks/traces/baseline_prefill_p1024.sqlite] with [/usr/local/cuda-13.2/NsightSystems-cli-2026.2.1/target-linux-x64/reports/nvtx_sum.py]... 
+
+ ** NVTX Range Summary (nvtx_sum):
+
++----------+-----------------+-----------+------------+------------+----------+----------+-------------+---------+--------------------------------+
+| Time (%) | Total Time (ns) | Instances |  Avg (ns)  |  Med (ns)  | Min (ns) | Max (ns) | StdDev (ns) |  Style  |             Range              |
++----------+-----------------+-----------+------------+------------+----------+----------+-------------+---------+--------------------------------+
+|     20.7 |        14281951 |         1 | 14281951.0 | 14281951.0 | 14281951 | 14281951 |         0.0 | PushPop | :scenario prefill_p1024        |
+|     18.7 |        12936735 |         1 | 12936735.0 | 12936735.0 | 12936735 | 12936735 |         0.0 | PushPop | :static batch 0 B=1 P=1024 O=1 |
+|     17.0 |        11761401 |         1 | 11761401.0 | 11761401.0 | 11761401 | 11761401 |         0.0 | PushPop | :forward 0 tokens=1024         |
+|     12.3 |         8488958 |        24 |   353706.6 |   333917.5 |   326633 |   751430 |     85297.0 | PushPop | :attention                     |
+|      4.1 |         2822596 |        24 |   117608.2 |   113717.0 |   110937 |   194976 |     16657.6 | PushPop | :rope                          |
+|      3.9 |         2726553 |        24 |   113606.4 |   111198.0 |   108669 |   152520 |      8861.1 | PushPop | :mlp                           |
+|      3.2 |         2195872 |        24 |    91494.7 |    85327.0 |    83611 |   225345 |     28567.3 | PushPop | :qkv-proj                      |
+|      1.6 |         1126013 |        24 |    46917.2 |    44789.0 |    43186 |    90301 |      9410.2 | PushPop | :out-proj                      |
+|      1.5 |         1055868 |        24 |    43994.5 |    39087.5 |    37547 |   132668 |     19205.4 | PushPop | :sdpa                          |
+|      1.3 |          916866 |         1 |   916866.0 |   916866.0 |   916866 |   916866 |         0.0 | PushPop | :layer 0                       |
+|      0.7 |          501191 |         1 |   501191.0 |   501191.0 |   501191 |   501191 |         0.0 | PushPop | :layer 1                       |
+|      0.7 |          477332 |         1 |   477332.0 |   477332.0 |   477332 |   477332 |         0.0 | PushPop | :layer 2                       |
+|      0.7 |          468748 |         1 |   468748.0 |   468748.0 |   468748 |   468748 |         0.0 | PushPop | :layer 3                       |
+|      0.7 |          465880 |         1 |   465880.0 |   465880.0 |   465880 |   465880 |         0.0 | PushPop | :layer 5                       |
+|      0.7 |          464554 |         1 |   464554.0 |   464554.0 |   464554 |   464554 |         0.0 | PushPop | :layer 7                       |
+|      0.7 |          463681 |         1 |   463681.0 |   463681.0 |   463681 |   463681 |         0.0 | PushPop | :layer 6                       |
+|      0.7 |          462224 |         1 |   462224.0 |   462224.0 |   462224 |   462224 |         0.0 | PushPop | :layer 4                       |
+|      0.7 |          455176 |         1 |   455176.0 |   455176.0 |   455176 |   455176 |         0.0 | PushPop | :layer 19                      |
+|      0.7 |          455020 |         1 |   455020.0 |   455020.0 |   455020 |   455020 |         0.0 | PushPop | :layer 15                      |
+|      0.7 |          454116 |         1 |   454116.0 |   454116.0 |   454116 |   454116 |         0.0 | PushPop | :layer 16                      |
+|      0.7 |          453868 |         1 |   453868.0 |   453868.0 |   453868 |   453868 |         0.0 | PushPop | :layer 9                       |
+|      0.7 |          453707 |         1 |   453707.0 |   453707.0 |   453707 |   453707 |         0.0 | PushPop | :layer 14                      |
+|      0.7 |          452898 |         1 |   452898.0 |   452898.0 |   452898 |   452898 |         0.0 | PushPop | :layer 8                       |
+|      0.7 |          452777 |         1 |   452777.0 |   452777.0 |   452777 |   452777 |         0.0 | PushPop | :layer 17                      |
+|      0.7 |          452044 |         1 |   452044.0 |   452044.0 |   452044 |   452044 |         0.0 | PushPop | :layer 11                      |
+|      0.7 |          449495 |         1 |   449495.0 |   449495.0 |   449495 |   449495 |         0.0 | PushPop | :layer 10                      |
+|      0.6 |          448875 |         1 |   448875.0 |   448875.0 |   448875 |   448875 |         0.0 | PushPop | :layer 18                      |
+|      0.6 |          448867 |         1 |   448867.0 |   448867.0 |   448867 |   448867 |         0.0 | PushPop | :layer 23                      |
+|      0.6 |          448179 |         1 |   448179.0 |   448179.0 |   448179 |   448179 |         0.0 | PushPop | :layer 20                      |
+|      0.6 |          447822 |         1 |   447822.0 |   447822.0 |   447822 |   447822 |         0.0 | PushPop | :layer 12                      |
+|      0.6 |          447127 |         1 |   447127.0 |   447127.0 |   447127 |   447127 |         0.0 | PushPop | :layer 21                      |
+|      0.6 |          444207 |         1 |   444207.0 |   444207.0 |   444207 |   444207 |         0.0 | PushPop | :layer 13                      |
+|      0.6 |          443330 |         1 |   443330.0 |   443330.0 |   443330 |   443330 |         0.0 | PushPop | :layer 22                      |
+|      0.2 |          154111 |         1 |   154111.0 |   154111.0 |   154111 |   154111 |         0.0 | PushPop | :embedding                     |
+|      0.1 |           43438 |         1 |    43438.0 |    43438.0 |    43438 |    43438 |         0.0 | PushPop | :lm-head                       |
+|      0.0 |           22695 |         1 |    22695.0 |    22695.0 |    22695 |    22695 |         0.0 | PushPop | :final-norm                    |
+|      0.0 |           17987 |         1 |    17987.0 |    17987.0 |    17987 |    17987 |         0.0 | PushPop | :rotary+mask                   |
++----------+-----------------+-----------+------------+------------+----------+----------+-------------+---------+--------------------------------+
+
+Processing [benchmarks/traces/baseline_prefill_p1024.sqlite] with [/usr/local/cuda-13.2/NsightSystems-cli-2026.2.1/target-linux-x64/reports/cuda_gpu_kern_sum.py]... 
+
+ ** CUDA GPU Kernel Summary (cuda_gpu_kern_sum):
+
++----------+-----------------+-----------+-----------+-----------+----------+----------+-------------+------------------------------------------------------------------------------------------------------+
+| Time (%) | Total Time (ns) | Instances | Avg (ns)  | Med (ns)  | Min (ns) | Max (ns) | StdDev (ns) |                                                 Name                                                 |
++----------+-----------------+-----------+-----------+-----------+----------+----------+-------------+------------------------------------------------------------------------------------------------------+
+|     23.9 |         1112636 |         1 | 1112636.0 | 1112636.0 |  1112636 |  1112636 |         0.0 | void cutlass::Kernel2<cutlass_75_tensorop_bf16_s1688gemm_bf16_128x128_tn_align1>(T1::Params)         |
+|     12.0 |          558238 |        48 |   11630.0 |   11296.0 |     6528 |    17248 |      5037.3 | nvjet_sm90_tst_128x64_64x8_1x2_h_bz_TNT                                                              |
+|     10.1 |          471743 |        72 |    6552.0 |    6432.0 |     6240 |     7104 |       258.2 | nvjet_sm90_tst_128x64_64x8_1x2_h_bz_bias_TNT                                                         |
+|      8.8 |          412542 |        96 |    4297.3 |    4320.0 |     4064 |     4640 |       123.1 | void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::n… |
+|      8.8 |          409695 |        96 |    4267.7 |    4224.0 |     3840 |     4768 |       286.0 | void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::n… |
+|      7.8 |          365183 |        24 |   15216.0 |   15184.0 |    14976 |    15424 |       135.4 | nvjet_sm90_tst_256x128_64x4_1x2_h_bz_coopA_bias_TNT                                                  |
+|      6.7 |          313950 |        24 |   13081.3 |   13088.0 |    12896 |    13216 |        98.6 | cudnn_generated_fort_native_sdpa_sm90_flash_fprop_wgmma_f16_knob_7_64x128x64_4x1x1_cga1x1x1_kernel0… |
+|      6.7 |          313312 |        48 |    6527.3 |    6512.0 |     6400 |     6720 |        79.9 | void at::native::<unnamed>::CatArrayBatchedCopy<at::native::<unnamed>::OpaqueType<(unsigned int)2>,… |
+|      4.8 |          226080 |        49 |    4613.9 |    4608.0 |     4448 |     4832 |        95.9 | void at::native::<unnamed>::vectorized_layer_norm_kernel<c10::BFloat16, float, (bool)0>(int, T2, co… |
+|      3.2 |          147198 |        24 |    6133.3 |    6144.0 |     6080 |     6176 |        34.9 | void at::native::vectorized_elementwise_kernel<(int)8, at::native::GeluCUDAKernelImpl(at::TensorIte… |
+|      3.0 |          138624 |        48 |    2888.0 |    2832.0 |     2656 |     3264 |       235.9 | void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::n… |
+|      2.6 |          123071 |        48 |    2564.0 |    2655.5 |     2048 |     3328 |       355.1 | void at::native::vectorized_elementwise_kernel<(int)8, at::native::CUDAFunctor_add<c10::BFloat16>, … |
+|      0.3 |           14240 |         1 |   14240.0 |   14240.0 |    14240 |    14240 |         0.0 | void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::Ar… |
+|      0.3 |           13344 |         1 |   13344.0 |   13344.0 |    13344 |    13344 |         0.0 | void at::native::<unnamed>::cunn_SoftMaxForward<(int)8, c10::BFloat16, float, c10::BFloat16, at::na… |
+|      0.2 |            7936 |         1 |    7936.0 |    7936.0 |     7936 |     7936 |         0.0 | void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::fu… |
+|      0.2 |            7904 |         1 |    7904.0 |    7904.0 |     7904 |     7904 |         0.0 | void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::fu… |
+|      0.1 |            4928 |         1 |    4928.0 |    4928.0 |     4928 |     4928 |         0.0 | void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<c10::BFloat16, at::native::fu… |
+|      0.1 |            4576 |         2 |    2288.0 |    2288.0 |     2208 |     2368 |       113.1 | void at::native::_assert_async_cuda_kernel<bool>(const T1 *, at::native::Msg)                        |
+|      0.1 |            3456 |         1 |    3456.0 |    3456.0 |     3456 |     3456 |         0.0 | void at::native::vectorized_gather_kernel<(int)16, long>(char *, char *, T2 *, int, long, long, lon… |
+|      0.1 |            3040 |         2 |    1520.0 |    1520.0 |     1472 |     1568 |        67.9 | void at::native::vectorized_elementwise_kernel<(int)4, void at::native::compare_scalar_kernel<c10::… |
+|      0.0 |            2048 |         1 |    2048.0 |    2048.0 |     2048 |     2048 |         0.0 | void at::native::<unnamed>::distribution_elementwise_grid_stride_kernel<float, (int)4, void at::nat… |
+|      0.0 |            1696 |         1 |    1696.0 |    1696.0 |     1696 |     1696 |         0.0 | void at::native::unrolled_elementwise_kernel<at::native::BUnaryFunctor<c10::BFloat16, c10::BFloat16… |
+|      0.0 |            1632 |         1 |    1632.0 |    1632.0 |     1632 |     1632 |         0.0 | void at::native::vectorized_elementwise_kernel<(int)8, at::native::BinaryFunctor<c10::BFloat16, c10… |
+|      0.0 |            1536 |         1 |    1536.0 |    1536.0 |     1536 |     1536 |         0.0 | void at::native::<unnamed>::CatArrayBatchedCopy_alignedK_contig<at::native::<unnamed>::OpaqueType<(… |
+|      0.0 |            1504 |         1 |    1504.0 |    1504.0 |     1504 |     1504 |         0.0 | void at::native::vectorized_elementwise_kernel<(int)4, at::native::BinaryFunctor<bool, bool, bool, … |
+|      0.0 |            1312 |         1 |    1312.0 |    1312.0 |     1312 |     1312 |         0.0 | void at::native::vectorized_elementwise_kernel<(int)4, at::native::AUnaryFunctor<c10::BFloat16, c10… |
+|      0.0 |            1312 |         1 |    1312.0 |    1312.0 |     1312 |     1312 |         0.0 | void at::native::vectorized_elementwise_kernel<(int)4, at::native::bitwise_not_kernel_cuda(at::Tens… |
++----------+-----------------+-----------+-----------+-----------+----------+----------+-------------+------------------------------------------------------------------------------------------------------+
+
+Processing [benchmarks/traces/baseline_prefill_p1024.sqlite] with [/usr/local/cuda-13.2/NsightSystems-cli-2026.2.1/target-linux-x64/reports/cuda_api_sum.py]... 
+
+ ** CUDA API Summary (cuda_api_sum):
+
++----------+-----------------+-----------+----------+----------+----------+----------+-------------+--------------------------+
+| Time (%) | Total Time (ns) | Num Calls | Avg (ns) | Med (ns) | Min (ns) | Max (ns) | StdDev (ns) |           Name           |
++----------+-----------------+-----------+----------+----------+----------+----------+-------------+--------------------------+
+|     46.8 |         1496594 |       426 |   3513.1 |   3235.5 |     2666 |    41010 |      2027.8 | cudaLaunchKernel         |
+|     24.7 |          788700 |         1 | 788700.0 | 788700.0 |   788700 |   788700 |         0.0 | cudaDeviceSynchronize    |
+|     18.1 |          579889 |       168 |   3451.7 |   3356.5 |     2688 |     9455 |       712.1 | cuLaunchKernelEx         |
+|      3.3 |          104598 |        24 |   4358.3 |   3639.0 |     3354 |    12673 |      2160.5 | cudaMemsetAsync          |
+|      1.5 |           49537 |         2 |  24768.5 |  24768.5 |    18434 |    31103 |      8958.3 | cudaMemcpyAsync          |
+|      1.4 |           43596 |       426 |    102.3 |     89.0 |       80 |     1558 |        80.3 | cuKernelGetName          |
+|      0.9 |           28677 |         3 |   9559.0 |   5700.0 |     4007 |    18970 |      8194.0 | cudaEventRecordWithFlags |
+|      0.9 |           28446 |       288 |     98.8 |     92.0 |       72 |      622 |        40.2 | cuKernelGetAttribute     |
+|      0.7 |           23005 |         3 |   7668.3 |   2300.0 |     1363 |    19342 |     10120.5 | cudaEventCreateWithFlags |
+|      0.5 |           17300 |        30 |    576.7 |    461.5 |      195 |     3598 |       582.4 | cudaStreamIsCapturing    |
+|      0.5 |           15165 |        48 |    315.9 |    291.5 |      164 |     1262 |       171.1 | cuKernelSetAttribute     |
+|      0.2 |            6335 |         1 |   6335.0 |   6335.0 |     6335 |     6335 |         0.0 | cuProfilerStart          |
+|      0.2 |            5661 |         1 |   5661.0 |   5661.0 |     5661 |     5661 |         0.0 | cuLaunchKernel           |
+|      0.2 |            5098 |         2 |   2549.0 |   2549.0 |     1539 |     3559 |      1428.4 | cudaEventQuery           |
+|      0.1 |            2108 |         3 |    702.7 |    340.0 |      339 |     1429 |       629.0 | cudaEventDestroy         |
+|      0.1 |            1684 |         1 |   1684.0 |   1684.0 |     1684 |     1684 |         0.0 | cuKernelGetFunction      |
++----------+-----------------+-----------+----------+----------+----------+----------+-------------+--------------------------+
+
