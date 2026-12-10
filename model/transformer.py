@@ -12,6 +12,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from inference.base_context import BaseInferenceContext
+
 from . import parallel_state as mpu
 from .config import TransformerConfig
 from .context_parallel import all_gather_causal_mask, zigzag_positions
@@ -157,6 +159,7 @@ class Transformer(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
+        inference_context: BaseInferenceContext | None = None,
     ) -> torch.Tensor:
         """Run this stage's slice of the model.
 
@@ -175,9 +178,18 @@ class Transformer(nn.Module):
         and attention stays inside each document. Tokens equal to
         ``pad_token_id`` are padding, which the MoE router leaves out of its
         losses.
+
+        ``inference_context`` is an inference step (``inference/``): every
+        attention layer reads and writes the KV cache through it. ``None`` is
+        training, and nothing changes.
         """
         batch, seq_len = input_ids.shape
         device = input_ids.device
+        if inference_context is not None:
+            if self.context_parallel_size > 1:
+                raise NotImplementedError("inference does not support context parallelism")
+            if packed_seq_params is not None or attention_mask is not None:
+                raise ValueError("an inference step takes neither packed_seq_params nor an attention_mask")
         if self.context_parallel_size > 1 and attention_mask is not None:
             raise NotImplementedError("a padding attention_mask is not supported under context parallelism")
         if packed_seq_params is not None:
@@ -243,6 +255,7 @@ class Transformer(nn.Module):
                 x = block(
                     x, cos=cos, sin=sin, attn_mask=attn_mask,
                     packed_seq_params=packed_seq_params, padding_mask=padding_mask,
+                    inference_context=inference_context,
                 )
 
         if not self.post_process:

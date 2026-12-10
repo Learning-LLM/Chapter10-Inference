@@ -684,6 +684,13 @@ def main() -> None:
             profile_start_step=args.profile_start_step,
             profile_stop_step=args.profile_stop_step,
             profile_ranks=args.profile_ranks,
+            checkpoint_metadata={
+                "tokenizer_name": args.tokenizer_name,
+                "vocab_size": dataset.vocab_size,
+                "eos_token_id": dataset.tokenizer.eos_token_id,
+                "packed_sequences": args.packed_sequences,
+                "seq_len": args.seq_len,
+            },
         )
 
         train(model, dataset, train_args, device)

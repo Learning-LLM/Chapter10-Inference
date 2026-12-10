@@ -8,6 +8,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from inference.base_context import BaseInferenceContext
+
 from . import parallel_state as mpu
 from .context_parallel import gather_kv_from_context_parallel_region, ring_attention
 from .mappings import gather_from_sequence_parallel_region
@@ -85,8 +87,11 @@ class MultiHeadAttention(nn.Module):
         sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
+        inference_context: BaseInferenceContext | None = None,
     ) -> torch.Tensor:
         """Self-attention on ``x`` of shape ``(batch, seq, d_model)`` or a sequence shard."""
+        if inference_context is not None:
+            raise NotImplementedError("attention against a KV cache arrives in phase 3")
         if self.sequence_parallel:
             with nvtx_range("sp-all-gather"):
                 x = gather_from_sequence_parallel_region(x)
@@ -170,7 +175,10 @@ class MultiHeadAttention(nn.Module):
                 scores = scores + attn_mask
 
         with nvtx_range("softmax+dropout"):
-            attn = F.softmax(scores, dim=-1)
+            # fp32 even when the model itself runs in bf16 (inference casts
+            # the weights; autocast would upcast softmax anyway). The fp32 mask
+            # has already promoted the scores, so ``v`` sets the matmul's dtype.
+            attn = F.softmax(scores, dim=-1, dtype=torch.float32)
             # attn is over this rank's *own* heads (num_heads_per_partition), a
             # tensor-parallel region: fork to the tp-rank-offset RNG so the mask over
             # the full head set is i.i.d. rather than the same pattern on every rank.
@@ -181,7 +189,7 @@ class MultiHeadAttention(nn.Module):
                     attn = self.attn_dropout(attn)
 
         with nvtx_range("attn-v"):
-            return torch.matmul(attn, v)
+            return torch.matmul(attn.to(v.dtype), v)
 
     def _sdpa(self, q, k, v, attn_mask, scale) -> torch.Tensor:
         dropout_p = self.attn_dropout.p if self.training else 0.0

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
-from .bench import RESULTS_DIR
+RESULTS_DIR = Path(__file__).parent / "results"
 
 METRICS = {
     "makespan_s": ("Makespan (s)", "{:.3f}", False),

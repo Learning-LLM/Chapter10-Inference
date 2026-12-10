@@ -86,7 +86,7 @@ phase will do, how it will be checked, and which numbers it should move.
 | --- | --- | --- | --- |
 | [Baseline](#baseline-transformergenerate) | The benchmark, the scenarios, nsys traces of `generate()` | | ✅ done |
 | [0](#phase-0--kernel-feasibility) | A probe of flash-attention's paged-KV kernels: block sizes, mask alignment, scattered block tables | | ✅ done |
-| [1](#phase-1--checkpoints-and-model-loading) | Checkpoints that carry their config; a loader that rebuilds and casts the model; an `inference_context` argument through the model | nothing (checked) | planned |
+| [1](#phase-1--checkpoints-and-model-loading) | Checkpoints that carry their config; a loader that rebuilds and casts the model; an `inference_context` argument through the model | nothing (checked) | ✅ done |
 | [2](#phase-2--the-block-allocator-and-the-dynamic-context) | The KV block allocator and the dynamic context's bookkeeping: request slots, per-token metadata, pause / resume / evict | nothing (CPU only) | planned |
 | [3](#phase-3--paged-attention) | Paged attention: write K/V into the cache, attend with flash-attention or a PyTorch reference; last-token logits | decode TPOT, throughput | planned |
 | [4](#phase-4--the-engine-in-flight-batching) | The engine and the text-generation controller: scheduling, sampling, termination; a generation CLI | mixed-length makespan, TTFT | planned |
@@ -435,24 +435,24 @@ optimistic. One H100 80GB, torch 2.12 (NGC 26.04), bf16.
 | Scenario | TTFT (ms) | Prefill tokens/s | Peak memory (GB) |
 | --- | --- | --- | --- |
 | `prefill_p128` | 8.5 | 15.1k | 0.80 |
-| `prefill_p512` | 8.5 | 59.9k | 0.84 |
-| `prefill_p1024` | 11.0 | 92.8k | 0.89 |
-| `prefill_p2048` | 12.3 | 167k | 0.98 |
-| `prefill_b8_p1024` | 28.9 | 283k | 1.57 |
+| `prefill_p512` | 8.7 | 59.3k | 0.84 |
+| `prefill_p1024` | 9.4 | 110k | 0.88 |
+| `prefill_p2048` | 10.4 | 198k | 0.98 |
+| `prefill_b8_p1024` | 28.8 | 285k | 1.57 |
 
 **`medium`, decode** (512-token prompts, 128 output tokens):
 
 | Scenario | TTFT (ms) | TPOT (ms) | Output tokens/s | E2E (s) | Peak memory (GB) |
 | --- | --- | --- | --- | --- | --- |
-| `decode_b1` | 8.8 | 7.32 | 136 | 0.94 | 0.85 |
-| `decode_b8` | 15.9 | 16.33 | 490 | 2.09 | 1.28 |
-| `decode_b32` | 54.4 | 60.68 | 528 | 7.76 | 2.75 |
+| `decode_b1` | 8.8 | 7.47 | 134 | 0.96 | 0.85 |
+| `decode_b8` | 15.7 | 16.30 | 491 | 2.09 | 1.28 |
+| `decode_b32` | 54.7 | 60.56 | 529 | 7.75 | 2.75 |
 
 **`medium`, mixed lengths:**
 
 | Scenario | Makespan (s) | Output tokens/s | TTFT mean / p90 (s) | TPOT mean (ms) | E2E p90 (s) | Peak memory (GB) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `variable` | 60.7 | 166 | 22.6 / 45.7 | 57.4 | 54.6 | 2.74 |
+| `variable` | 60.7 | 166 | 22.6 / 45.7 | 57.3 | 54.5 | 2.74 |
 | `shared_prefix` | 22.1 | 234 | 8.3 / 16.6 | 42.9 | 20.7 | 2.15 |
 
 **`small` (29M), the launch-bound case:**
@@ -468,9 +468,13 @@ optimistic. One H100 80GB, torch 2.12 (NGC 26.04), bf16.
 | `shared_prefix` | 1,026 (mean) | 5.30 | 1,900 | 2.73 |
 
 The three runs of each scenario agree to within 2% of the makespan,
-except the prefill scenarios that take about 2 ms: there a single run's
-noise is up to 12% on `medium` and up to 90% on `small`, so read those as
-indicative.
+except the single-forward prefill scenarios: there a single run's noise
+is up to 12% on `medium` and up to 90% on `small`, so read those as
+indicative. Whole runs can be off too. The first baseline run, committed
+with the benchmark, had `prefill_p1024` at 11.0 ms and `prefill_p2048`
+at 12.3 ms; re-run on an idle GPU, the same code gives 9.4 and 10.4 ms
+every time, and those are the numbers above. Every other scenario agreed
+to within 2%.
 
 ### Where the time goes
 
@@ -497,7 +501,7 @@ kernels'. The same scenarios without nsys:
 
 | Scenario | Without nsys (benchmark) | Under nsys |
 | --- | --- | --- |
-| `decode_b1`, TPOT | 7.3 ms | 11.2 ms |
+| `decode_b1`, TPOT | 7.5 ms | 11.2 ms |
 | `prefill_p128`, TTFT | 8.5 ms | 13.6 ms |
 
 so host times read from a trace are about 1.5× the real ones on this
@@ -507,10 +511,10 @@ Four things stand out.
 
 **1. Decode recomputes everything.** A decode step of `decode_b32`
 pushes 32 × 512 to 32 × 639 tokens through the model, more than the
-8 × 1024 of `prefill_b8_p1024`, and takes about twice as long (60.7 against
-28.9 ms). TPOT therefore grows with the batch (7.3, 16.3, 60.7 ms) and
-with the context, and throughput hardly grows past batch 8 (490 against
-528 tokens/s). In `variable`, 18.2 million token positions go through the
+8 × 1024 of `prefill_b8_p1024`, and takes about twice as long (60.6 against
+28.8 ms). TPOT therefore grows with the batch (7.5, 16.3, 60.6 ms) and
+with the context, and throughput hardly grows past batch 8 (491 against
+529 tokens/s). In `variable`, 18.2 million token positions go through the
 model to produce 48 thousand prompt and output tokens: 376 times the
 positions a KV cache would process, each token once.
 
@@ -547,9 +551,9 @@ the traces each `layer i` range is about 450 µs wide, roughly 18 µs of
 CPU time per kernel, of which the CUDA launch call itself is about
 3.5 µs (`cudaLaunchKernel` in the CUDA API summary); the rest is Python
 and PyTorch's dispatcher. That is about 11 ms per forward under nsys, and
-7–8 ms without it (`decode_b1`'s 7.3 ms TPOT, `prefill_p128`'s 8.5 ms).
+7–8 ms without it (`decode_b1`'s 7.5 ms TPOT, `prefill_p128`'s 8.5 ms).
 A forward cannot take less than that, whatever its size:
-`prefill_p128` and `prefill_p512` both take 8.5 ms. In `prefill_p128`
+`prefill_p128` and `prefill_p512` take 8.5 and 8.7 ms. In `prefill_p128`
 the GPU is busy for 2.2 of the forward's 12.1 ms (18%), in `decode_b1`
 31%, in `prefill_p1024` 36%. Batched decode only looks efficient (94–98%
 busy) because it recomputes so much. On `small` the floor is about
@@ -583,7 +587,7 @@ These are predictions from the traces, to be checked by each phase:
   decode step processes one token per request, and the LM head runs on
   one row per request. Decode will then hit the host-bound floor of
   point 3, about 8 ms per step on `medium` at every batch size up to 32,
-  so `decode_b32` should approach 32 / 8 ms ≈ 4,000 tokens/s, against 528.
+  so `decode_b32` should approach 32 / 8 ms ≈ 4,000 tokens/s, against 529.
 * **Phase 4 (in-flight batching)** admits all of `variable` at once,
   memory permitting, with no padding: TTFT should drop from tens of
   seconds to the time of one or a few prefill steps.
@@ -603,7 +607,8 @@ baseline. The full tables come from `python -m benchmarks.compare`.
 
 | Phase | `prefill_p2048` TTFT (ms) | `decode_b1` TPOT (ms) | `decode_b32` TPOT (ms) | `decode_b32` output tok/s | `variable` makespan (s) | `variable` TTFT mean (s) | `shared_prefix` TTFT mean (s) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Baseline | 12.3 | 7.32 | 60.68 | 528 | 60.7 | 22.6 | 8.3 |
+| Baseline | 10.4 | 7.47 | 60.56 | 529 | 60.7 | 22.6 | 8.3 |
+| 1 — checkpoints, `inference_context` | 10.5 (1.02×) | 7.40 (0.99×) | 60.53 (1.00×) | 529 (1.00×) | 60.7 (1.00×) | 22.6 (1.00×) | 8.3 (1.00×) |
 | 3 — paged attention | | | | | | | |
 | 4 — in-flight batching | | | | | | | |
 | 6 — decode CUDA graphs | | | | | | | |
@@ -671,22 +676,263 @@ What follows for the design:
 
 ## Phase 1 — Checkpoints and model loading
 
-*Planned.*
+A trained model can now be loaded for inference with no model flags, on
+any number of GPUs in any TP / PP layout, whatever layout it was trained
+in. The model also takes the `inference_context` argument the later
+phases fill in. Nothing in training or in `generate()` changed speed.
 
-* `train/trainer.py`'s checkpoints also store the model config, the
-  tokenizer name and the packed-sequences flag. Older checkpoints load with
-  the config given on the command line.
-* `inference/checkpoint.py` rebuilds the model from a checkpoint for any
-  TP and PP layout the shards were saved with, and casts it to bf16.
-* `Transformer`, `TransformerBlock` and `MultiHeadAttention` take an
-  `inference_context=None` argument. Without it every path is chapter 9's,
-  unchanged.
-* A small model trained on wikitext, kept as a fixed target for the
-  correctness checks.
+```python
+from inference.checkpoint import load_model
 
-**Check:** a checkpoint loads with no model flags and gives the same
-logits as the model that saved it; the training checkers still pass. The
-baseline benchmark is re-run to confirm nothing moved.
+model, info = load_model("checkpoints/small_packed/final")  # bf16, eval, on cuda
+info.metadata  # {'tokenizer_name': 'gpt2', 'vocab_size': 50258, 'eos_token_id': 50256,
+               #  'packed_sequences': True, 'seq_len': 512}
+```
+
+### What changed
+
+| File | Change |
+| --- | --- |
+| `train/trainer.py` | Every shard also stores `format_version` (1), the `TransformerConfig` as a dict, and the run's `metadata` |
+| `train/train.py` | Fills the metadata: tokenizer name, vocabulary size, EOS id, packed-sequences flag, training sequence length |
+| `inference/checkpoint.py` | New: reads a checkpoint's shards and info, builds the inference config, re-shards the weights into the current layout, casts |
+| `inference/base_context.py` | New: `BaseInferenceContext`, the type the model accepts; its subclasses arrive in phases 2 and 3 |
+| `model/transformer.py`, `transformer_block.py`, `attention.py` | `forward(..., inference_context=None)`, passed down to attention. With a context, `Transformer` refuses CP, packed-sequence params and an attention mask, and attention raises `NotImplementedError` until phase 3 |
+| `model/attention.py` | The `math` backend's softmax runs in fp32 explicitly (see below) |
+| `tools/check_checkpoint.py` | New: the logits check across layouts |
+
+**Checkpoint format.** The trainer still writes one file per shard,
+`{prefix}_pp{p}_tp{t}[_ep{e}].pt`, and now each file holds the config
+and metadata. Older checkpoints (format 0) still load, but need the
+config: `load_model(prefix, config=TransformerConfig(...))`. Without
+one the loader refuses with a message saying so. Stripping the config
+from the target model's shard and loading it that way gives logits
+identical to the normal load.
+
+**The inference config** is the saved one with the parallel sizes
+replaced by the current process's, and with what only training needs
+switched off: dropout 0, no expert capacity factor (inference is
+dropless, so a token's experts don't depend on what else is in the
+step), no compiled routing (shapes change every step). CP > 1 is
+refused. `max_seq_len` can be raised past the training length because
+it only sizes the RoPE tables, which are not saved. Unknown config
+fields are an error rather than silently dropped.
+
+**Re-sharding.** For every parameter of the model being built,
+`load_state_into` finds where it lives in the checkpoint and cuts out
+this rank's piece:
+
+* **Pipeline stage.** Layer names are stage-local (`blocks.{i}`), so the
+  target's local index plus its `layer_offset` gives the global layer,
+  and global layer // layers-per-source-stage gives the source stage. The
+  embedding comes from the first stage, the final norm and LM head from
+  the last.
+* **Expert-parallel rank.** Global expert `e` lives on source EP rank
+  `e // experts_per_rank` at local index `e % experts_per_rank`, either
+  `local_experts.{i}` (sequential experts) or row `i` of the stacked
+  weights (grouped experts).
+* **Tensor-parallel split**, read from the module type rather than from
+  names: `ColumnParallelLinear` splits weight and bias along dim 0,
+  `RowParallelLinear` its weight along dim 1, and `GroupedExperts` its
+  fc1 weight and bias along dim 1 and fc2's weight along dim 2. The
+  source TP shards are concatenated into the full tensor, then chunked
+  for the target TP size.
+* **Vocabulary padding.** The embedding and LM head are padded so their
+  rows divide by TP. If the target layout pads further than the source,
+  zero rows are added. Logits at and above `info.vocab_size` are never
+  used.
+
+The examples below load the dense test checkpoint, trained at TP 2 × PP
+2 (d_model 256, 4 layers, FFN 1024), into other layouts. The trainer
+wrote it as one file per shard, which the loader indexes by
+`(pp, tp, ep)`. A file with no `_ep` suffix counts as EP rank 0:
+
+```text
+final_pp0_tp0.pt  final_pp0_tp1.pt  final_pp1_tp0.pt  final_pp1_tp1.pt
+```
+
+The config, step and metadata are the same in every shard, so they are
+read from the first one, `(0, 0, 0)`.
+
+**An attention weight, at TP 4.** TP rank 1 needs
+`blocks.3.attn.q_proj.weight`, shape `(64, 256)`. Layer 3 is on source
+stage 3 // 2 = 1 as its local layer 1, so the loader reads
+`blocks.1.attn.q_proj.weight` from `final_pp1_tp0.pt` and
+`final_pp1_tp1.pt`, `(128, 256)` each. It's a `ColumnParallelLinear`,
+so the two are concatenated along dim 0 into the full `(256, 256)`,
+chunked four ways, and rank 1 keeps rows 64 to 127. `out_proj`
+(`RowParallelLinear`) goes the same way along dim 1. A layer norm is
+replicated, so it is taken from the first TP shard as it is.
+
+**A layer, at PP 4.** PP rank 2 holds one layer and has `layer_offset`
+2, so its `blocks.0.mlp.fc1.weight` is global layer 2: source stage
+2 // 2 = 1, local layer 0. Without the offset it would load global layer
+0, from stage 0. That mistake is the `--break pp-offset` control below,
+which fails.
+
+**The vocabulary, at TP 4.** The saved config already holds the
+vocabulary padded for TP 2: 50,258 (the tokenizer's 50,257 rounded up
+to a multiple of 2). TP 4 pads it to a multiple of 4, 50,260. The two
+`(25129, 256)` LM-head shards concatenate to 50,258 rows, two zero rows
+are added, and each rank gets `(12565, 256)`. The embedding is
+replicated, not split, and is padded the same way to `(50260, 256)`.
+Since padding starts from the saved size, the vocabulary never shrinks.
+At TP 1 it stays 50,258.
+
+**Grouped experts, EP 2 to EP 1.** The MoE test checkpoint has 4
+experts, 2 per EP rank, in `final_pp0_tp0_ep{0,1}.pt`. Each file's
+`fc1_weight` is `(2, 1024, 256)`. At EP 1 one rank holds all four,
+`(4, 1024, 256)`, and assembles it row by row:
+
+| Target row (global expert) | Source EP rank | Source row |
+| --- | --- | --- |
+| 0 | 0 | 0 |
+| 1 | 0 | 1 |
+| 2 | 1 | 0 |
+| 3 | 1 | 1 |
+
+The stacked rows are then split across TP along the FFN dim, dim 1 for
+`fc1_weight` and dim 2 for `fc2_weight`. With sequential experts the
+index is in the key instead (`...experts.local_experts.1.fc1.weight`);
+the loader rewrites it to the source rank's local index. Non-expert
+parameters of an MoE layer, such as the router, are the same on every EP
+rank and are read from EP rank 0.
+
+The state dict is loaded with `strict=True`, so a missing or extra key
+is an error, never a parameter silently left at its random
+initialization. Shards are memory-mapped, so a rank reads only the
+tensors it needs. For a split tensor it still builds the full tensor on
+the CPU before cutting its slice, which is fine at this size. A large
+model would read only the overlapping slices. Layers must divide evenly
+between stages, which is also how the trainer places them.
+
+### Checks
+
+`tools/check_checkpoint.py` saves reference logits from the layout a
+checkpoint was trained in, then loads the checkpoint in another layout
+and compares:
+
+```bash
+# reference, in the trained layout
+torchrun --nproc-per-node 4 -m tools.check_checkpoint checkpoints/phase1/tp2pp2/final \
+    --tensor-model-parallel-size 2 --pipeline-model-parallel-size 2 --save-reference ref.pt
+# any other layout
+torchrun --nproc-per-node 4 -m tools.check_checkpoint checkpoints/phase1/tp2pp2/final \
+    --tensor-model-parallel-size 4 --sequence-parallel --reference ref.pt
+```
+
+It runs the model in both fp32 and bf16. **fp32 must match to a relative
+maximum error of 2e-5.** That tolerance checks the weights' placement
+and leaves room only for reduction order. bf16 can't be held to that,
+because a different TP size changes how the matmuls round, so its error
+is reported as a ratio to the bf16 error of the trained layout itself
+against its fp32 logits.
+
+**TF32 had to be turned off.** NGC containers set
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`, which makes fp32 matmuls use TF32
+whatever PyTorch's flags say. With it, fp32 differed by 1.3e-4 between
+layouts; the checker sets it to 0 before importing torch, and the error
+dropped to 3.8e-7.
+
+Three checkpoints, each trained 20 steps (d 256, 4 layers, 8 heads, FFN
+1024, sequence 128) to cover the layouts and both expert
+implementations:
+
+| Checkpoint | Trained as | Loaded as | fp32 error | bf16 error vs trained layout |
+| --- | --- | --- | --- | --- |
+| dense | TP 2 × PP 2 | TP 1 | 3.8e-7 | 0.98× |
+| | | TP 2 | 0 | 1.00× |
+| | | TP 4 | 3.8e-7 | 0.98× |
+| | | TP 4 + SP | 3.8e-7 | 1.14× |
+| | | PP 2 | 3.8e-7 | 0.98× |
+| | | PP 4 | 3.8e-7 | 0.98× |
+| | | TP 2 + SP × PP 2 | 0 | 1.00× |
+| MoE, grouped experts, all-to-all | EP 2 × DP 2 | TP 1 | 3.6e-7 | 1.00× |
+| | | TP 2 + SP | 3.6e-7 | 1.01× |
+| | | PP 2 | 3.6e-7 | 1.00× |
+| MoE, sequential experts, all-gather | TP 2 + SP | TP 1 | 3.7e-7 | 1.27× |
+| | | TP 4 | 4.2e-7 | 0.78× |
+| | | TP 2 × PP 2 | 0 | 1.00× |
+
+The MoE models' bf16 error is about 7e-2, against 6e-3 for the dense
+one, in every layout including the trained one. That is routing: a bf16
+rounding difference flips a token's top-k choice now and then, and that
+token's output changes by a whole expert. The ratios of 0.78 and 1.27 are
+that effect at a different TP size; fp32, where nothing flips, matches.
+
+**Negative controls.** `--break` loads deliberately wrong, so the check
+is known to catch the mistakes it is for:
+
+| Break | Layout | fp32 error | |
+| --- | --- | --- | --- |
+| `tp-order`: TP shards concatenated in reverse | TP 1, dense | 1.1 | fails |
+| | TP 1, MoE sequential | 1.3 | fails |
+| `pp-offset`: stage-local layer index used as global | PP 2 | 0.23 | fails |
+| | PP 4 | 0.91 | fails |
+
+The whole matrix is `tools/check_checkpoint_matrix.sh` (4 GPUs). Its
+header has the commands that train the three checkpoints.
+
+**Training still matches.** `tools/check_packed_sequences` at DP 2 gives
+chapter 9's results: `math` fp32 7.0e-7 and bf16 1.00×, `sdpa` fp32
+1.6e-6 and bf16 1.03×.
+
+**The `math` attention path in pure bf16.** Training runs under
+autocast. The benchmark and inference instead cast the model to bf16,
+and there the `math` backend failed: the fp32 causal mask promoted the
+scores to fp32, and the matmul with bf16 `v` refused the mix. The
+softmax now runs in fp32 explicitly (`F.softmax(..., dtype=torch.float32)`)
+and its result is cast back to `v`'s dtype. Under autocast that is the
+same computation as before, which the training check above confirms.
+
+### The target model
+
+`checkpoints/small_packed/final` is a fixed model for later phases'
+correctness checks: from phase 3 on, generation is compared against
+`generate()` on it. It is git-ignored, so it is rebuilt with:
+
+```bash
+# in an environment with transformers and datasets (see below)
+torchrun --standalone --nproc-per-node 2 -m train.train --packed-sequences \
+    --attention-backend sdpa --seq-len 512 --num-heads 8 --batch-size 16 \
+    --num-steps 3000 --log-every 250 --output-dir checkpoints/small_packed
+```
+
+It is the `small` shape (29M parameters: d 256, 4 layers, 8 heads, FFN
+1024), trained with DP 2 on wikitext-2 with packed sequences. Training
+loss falls from 7.54 at step 250 to 3.28 at step 3000 (perplexity 26.7).
+Wikitext-2 is small, so 3000 steps are about 20 passes over it, and that
+loss is training loss, not a measure of the model on new text. It writes
+fluent wikitext-style English, loaded with no flags and sampled greedily:
+
+> **The history of the city** had a large number of other groups ,
+> including the United Kingdom , the United States . The government ,
+> named " Iguanodon , " which were also known as the " Iguanodon "
+
+> **In 1999 , the band** announced that the group had previously worked
+> on a new edition of the film 's release , stating that it was " a lot
+> of music video , not to be released " . The album was released on
+
+Training runs in a separate environment from inference (a venv with
+torch 2.15, `transformers` and `datasets`; the NGC 26.04 container,
+torch 2.12, has no `transformers`). The checkpoint loads in both.
+
+### Benchmark
+
+Re-run against a fresh baseline from the previous commit, both on idle
+GPUs at the same time:
+
+| Scenario | Baseline | Phase 1 |
+| --- | --- | --- |
+| `prefill_p2048` TTFT | 10.4 ms | 10.5 ms (1.02×) |
+| `decode_b1` TPOT | 7.47 ms | 7.40 ms (0.99×) |
+| `decode_b32` TPOT | 60.56 ms | 60.53 ms (1.00×) |
+| `variable` makespan | 60.7 s | 60.7 s (1.00×) |
+| `shared_prefix` TTFT mean | 8.3 s | 8.3 s (1.00×) |
+
+Every scenario agrees to within 2%, and peak memory is identical. The
+benchmark uses the `sdpa` backend, so the softmax change doesn't run in
+it. `python -m benchmarks.compare baseline phase1` gives every metric.
 
 ---
 

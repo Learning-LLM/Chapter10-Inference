@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
@@ -98,6 +98,10 @@ class TrainArgs:
     profile_start_step: int | None = None
     profile_stop_step: int | None = None
     profile_ranks: tuple[int, ...] | None = None
+    # Saved with every checkpoint shard next to the model config, for loading
+    # without flags (inference/checkpoint.py): the tokenizer, its unpadded
+    # vocabulary size and EOS id, the packed-sequences flag, the sequence length.
+    checkpoint_metadata: dict | None = None
 
 
 def _lr_at(step: int, args: TrainArgs) -> float:
@@ -158,7 +162,10 @@ def _log_peak_memory(device: torch.device) -> None:
     )
 
 
-def _save_checkpoint(model: Transformer, path: Path, step: int) -> None:
+CHECKPOINT_FORMAT_VERSION = 1
+
+
+def _save_checkpoint(model: Transformer, path: Path, step: int, metadata: dict | None = None) -> None:
     """Write this rank's model shard (one piece of the TP x PP x EP grid).
 
     With model parallelism the full model is partitioned three ways:
@@ -176,10 +183,17 @@ def _save_checkpoint(model: Transformer, path: Path, step: int) -> None:
     A single rank therefore holds only the ``(pp_rank, tp_rank, ep_rank)`` block
     of the model. Saving just global rank 0 would drop every other shard. We tag
     each file with the indices so the grid of shards can be reassembled.
+
+    Every shard also carries the model config (with its vocabulary already
+    padded for this run's TP) and ``metadata``, so a checkpoint can be rebuilt
+    in any layout without the training flags.
     """
     experts = next((m for m in model.modules() if hasattr(m, "local_expert_indices")), None)
     torch.save(
         {
+            "format_version": CHECKPOINT_FORMAT_VERSION,
+            "config": asdict(model.config),
+            "metadata": dict(metadata or {}),
             "model": model.state_dict(),
             "step": step,
             "tp_rank": mpu.get_tensor_model_parallel_rank(),
@@ -598,7 +612,9 @@ def _train_single_stage(
                 t0 = time.time()
 
             if (step + 1) % args.save_every == 0 and save_this_rank:
-                _save_checkpoint(model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1)
+                _save_checkpoint(
+                    model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1, args.checkpoint_metadata
+                )
                 _log(f"  saved {_num_checkpoint_shards()} model shard(s) at step {step + 1}")
 
             step += 1
@@ -607,7 +623,7 @@ def _train_single_stage(
     verify_parameter_consistency(model, when="final")
 
     if save_this_rank:
-        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), step)
+        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), step, args.checkpoint_metadata)
     _log(f"training done; final checkpoint written ({_num_checkpoint_shards()} model shard(s))")
     _log_peak_memory(device)
 
@@ -775,7 +791,9 @@ def _train_pipeline(
             t0 = time.time()
 
         if (step + 1) % args.save_every == 0 and save_this_rank:
-            _save_checkpoint(model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1)
+            _save_checkpoint(
+                model, _checkpoint_path(output_dir, f"step_{step + 1}"), step + 1, args.checkpoint_metadata
+            )
             if is_logger:
                 print(f"  saved {_num_checkpoint_shards()} model shards at step {step + 1}", flush=True)
 
@@ -783,7 +801,7 @@ def _train_pipeline(
     verify_parameter_consistency(model, when="final")
 
     if save_this_rank:
-        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), args.num_steps)
+        _save_checkpoint(model, _checkpoint_path(output_dir, "final"), args.num_steps, args.checkpoint_metadata)
     if is_logger:
         print(f"training done ({pp_size}-stage pipeline)", flush=True)
         _log_peak_memory(device)

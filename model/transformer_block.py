@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from inference.base_context import BaseInferenceContext
+
 from .attention import MultiHeadAttention
 from .config import TransformerConfig
 from .mlp import MLP
@@ -41,11 +43,13 @@ class TransformerBlock(nn.Module):
         attn_mask: torch.Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: torch.Tensor | None = None,
+        inference_context: BaseInferenceContext | None = None,
     ) -> torch.Tensor:
         """``padding_mask``: the padding of a packed batch, for the MoE router (see :class:`MoELayer`)."""
         with nvtx_range("attention"):
             x = x + self.attn(
-                self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask, packed_seq_params=packed_seq_params
+                self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask,
+                packed_seq_params=packed_seq_params, inference_context=inference_context,
             )
         with nvtx_range(self._mlp_nvtx_name):
             if self.is_moe:
