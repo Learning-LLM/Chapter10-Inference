@@ -29,11 +29,15 @@ CP_COMM_TYPES = ("all_gather", "p2p")
 ATTENTION_BACKENDS = ("math", "sdpa")
 
 
-def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int) -> int:
-    """Round vocab up so column-parallel lm_head shards evenly across TP ranks."""
-    if tensor_model_parallel_size <= 1:
-        return vocab_size
-    return math.ceil(vocab_size / tensor_model_parallel_size) * tensor_model_parallel_size
+def padded_vocab_size(vocab_size: int, tensor_model_parallel_size: int, divisible_by: int = 1) -> int:
+    """Round vocab up so column-parallel lm_head shards evenly across TP ranks.
+
+    ``divisible_by`` (Megatron's ``--make-vocab-size-divisible-by``) also
+    rounds each rank's shard up to a multiple of it. cuBLAS only picks the
+    Hopper GEMM kernels when the LM head's output width is a multiple of 8.
+    """
+    multiple = max(tensor_model_parallel_size, 1) * divisible_by
+    return math.ceil(vocab_size / multiple) * multiple
 
 
 @dataclass

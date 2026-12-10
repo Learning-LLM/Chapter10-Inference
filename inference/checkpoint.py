@@ -42,7 +42,7 @@ import torch
 import torch.nn as nn
 
 from model import parallel_state as mpu
-from model.config import TransformerConfig
+from model.config import TransformerConfig, padded_vocab_size
 from model.moe.experts import Experts, GroupedExperts
 from model.tp_layers import ColumnParallelLinear, RowParallelLinear
 from model.transformer import Transformer
@@ -122,13 +122,16 @@ def inference_config(
     sequence_parallel: bool | None = None,
     max_seq_len: int | None = None,
     attention_backend: str | None = None,
+    make_vocab_size_divisible_by: int = 128,
 ) -> TransformerConfig:
     """The saved config, set to this process's layout and for inference.
 
     ``config`` replaces the saved one (and is required for checkpoints that
     carry none); its parallel sizes are ignored either way. ``max_seq_len``
     only sizes the RoPE tables, which are not saved, so it can exceed the
-    training length.
+    training length. The vocabulary is padded to a multiple of
+    ``make_vocab_size_divisible_by`` x TP: the loader fills the new rows
+    with zeros, and their logits must be dropped before sampling.
     """
     if config is not None:
         values = dataclasses.asdict(config)
@@ -147,6 +150,7 @@ def inference_config(
 
     tp = mpu.get_tensor_model_parallel_world_size()
     values.update(
+        vocab_size=padded_vocab_size(values["vocab_size"], tp, make_vocab_size_divisible_by),
         tensor_model_parallel_size=tp,
         pipeline_model_parallel_size=mpu.get_pipeline_model_parallel_world_size(),
         expert_model_parallel_size=mpu.get_expert_model_parallel_world_size(),
@@ -288,6 +292,7 @@ def load_model(
     sequence_parallel: bool | None = None,
     max_seq_len: int | None = None,
     attention_backend: str | None = None,
+    make_vocab_size_divisible_by: int = 128,
 ) -> tuple[Transformer, CheckpointInfo]:
     """Rebuild a trained model from its checkpoint, cast to ``dtype``, in eval mode.
 
@@ -299,6 +304,7 @@ def load_model(
     model_config = inference_config(
         info, config=config, sequence_parallel=sequence_parallel,
         max_seq_len=max_seq_len, attention_backend=attention_backend,
+        make_vocab_size_divisible_by=make_vocab_size_divisible_by,
     )
     model = Transformer(model_config)
     load_state_into(model, info)

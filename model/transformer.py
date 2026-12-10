@@ -277,14 +277,19 @@ class Transformer(nn.Module):
         max_new_tokens: int,
         temperature: float = 1.0,
         top_k: int | None = None,
+        vocab_size: int | None = None,
     ) -> torch.Tensor:
-        """Greedy / top-k sampling (single-process or TP rank 0 with gathered logits)."""
+        """Greedy / top-k sampling (single-process or TP rank 0 with gathered logits).
+
+        ``vocab_size`` is the tokenizer's: logits of the padding rows above it
+        are dropped, so padding can never be sampled.
+        """
         if self.context_parallel_size > 1:
             raise NotImplementedError("generate() does not support context parallelism")
         self.eval()
         for _ in range(max_new_tokens):
             ids = input_ids[:, -self.config.max_seq_len :]
-            logits = self.forward(ids)[:, -1, :] / max(temperature, 1e-8)
+            logits = self.forward(ids)[:, -1, :vocab_size] / max(temperature, 1e-8)
             if top_k is not None:
                 v, _ = torch.topk(logits, k=top_k)
                 logits[logits < v[:, [-1]]] = float("-inf")

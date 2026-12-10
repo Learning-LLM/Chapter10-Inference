@@ -64,6 +64,7 @@ against the baseline below, so each change shows up as a number.
 - [Performance by phase](#performance-by-phase)
 - [Phase 0 — Kernel feasibility](#phase-0--kernel-feasibility)
 - [Phase 1 — Checkpoints and model loading](#phase-1--checkpoints-and-model-loading)
+- [Phase 1.1 — Padding the vocabulary](#phase-11--padding-the-vocabulary)
 - [Phase 2 — The block allocator and the dynamic context](#phase-2--the-block-allocator-and-the-dynamic-context)
 - [Phase 3 — Paged attention](#phase-3--paged-attention)
 - [Phase 4 — The engine: in-flight batching](#phase-4--the-engine-in-flight-batching)
@@ -87,6 +88,7 @@ phase will do, how it will be checked, and which numbers it should move.
 | [Baseline](#baseline-transformergenerate) | The benchmark, the scenarios, nsys traces of `generate()` | | ✅ done |
 | [0](#phase-0--kernel-feasibility) | A probe of flash-attention's paged-KV kernels: block sizes, mask alignment, scattered block tables | | ✅ done |
 | [1](#phase-1--checkpoints-and-model-loading) | Checkpoints that carry their config; a loader that rebuilds and casts the model; an `inference_context` argument through the model | nothing (checked) | ✅ done |
+| [1.1](#phase-11--padding-the-vocabulary) | The vocabulary padded to a multiple of 128 at inference, so the LM head gets Hopper GEMM kernels | everything with a batch: ~1.36× | ✅ done |
 | [2](#phase-2--the-block-allocator-and-the-dynamic-context) | The KV block allocator and the dynamic context's bookkeeping: request slots, per-token metadata, pause / resume / evict | nothing (CPU only) | planned |
 | [3](#phase-3--paged-attention) | Paged attention: write K/V into the cache, attend with flash-attention or a PyTorch reference; last-token logits | decode TPOT, throughput | planned |
 | [4](#phase-4--the-engine-in-flight-batching) | The engine and the text-generation controller: scheduling, sampling, termination; a generation CLI | mixed-length makespan, TTFT | planned |
@@ -369,9 +371,11 @@ Engines with in-flight batching ignore that grouping.
 ### Running it
 
 ```bash
-# All scenarios, the default medium model; writes benchmarks/results/<label>.json
-python -m benchmarks.bench --label baseline --engine baseline
-python -m benchmarks.bench --label baseline_small --model small
+# All scenarios, the default medium model; writes benchmarks/results/<label>.json.
+# The baseline is unpadded; from phase 1.1 the vocabulary is padded to 128 by default.
+python -m benchmarks.bench --label baseline --engine baseline --make-vocab-size-divisible-by 1
+python -m benchmarks.bench --label baseline_small --model small --make-vocab-size-divisible-by 1
+python -m benchmarks.bench --label phase1_1
 
 # Some scenarios only
 python -m benchmarks.bench --label scratch --scenarios decode_b8 variable --repeats 1
@@ -535,9 +539,9 @@ attention block (38.8% with its projections and RoPE) and the MLPs
 together. On `small` it is 76% of `variable`. It computes logits for
 every position although `generate()` keeps only the last. Its kernel is
 also a slow one: an sm75 CUTLASS GEMM with alignment 1, not the Hopper
-`nvjet` kernels the other GEMMs get. The likely cause is the odd
-vocabulary of 50,257, which leaves the weight's rows unaligned; that is
-inferred from the kernel name, not yet measured. RoPE comes third, at 22%
+`nvjet` kernels the other GEMMs get. The cause is the odd vocabulary of
+50,257: [phase 1.1](#phase-11--padding-the-vocabulary) measures it and
+pads the vocabulary, which makes the LM head 8× faster. RoPE comes third, at 22%
 (elementwise kernels 16%, its `cat` 6%), and the attention kernel itself
 is only 4.7%.
 
@@ -609,6 +613,7 @@ baseline. The full tables come from `python -m benchmarks.compare`.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Baseline | 10.4 | 7.47 | 60.56 | 529 | 60.7 | 22.6 | 8.3 |
 | 1 — checkpoints, `inference_context` | 10.5 (1.02×) | 7.40 (0.99×) | 60.53 (1.00×) | 529 (1.00×) | 60.7 (1.00×) | 22.6 (1.00×) | 8.3 (1.00×) |
+| 1.1 — vocabulary padded to 128 | 8.4 (0.81×) | 7.41 (0.99×) | 44.42 (0.73×) | 721 (1.36×) | 44.7 (0.74×) | 16.7 (0.74×) | 6.1 (0.73×) |
 | 3 — paged attention | | | | | | | |
 | 4 — in-flight batching | | | | | | | |
 | 6 — decode CUDA graphs | | | | | | | |
@@ -616,7 +621,9 @@ baseline. The full tables come from `python -m benchmarks.compare`.
 | 8 — prefix caching | | | | | | | |
 
 Phases 1 and 2 add no speed and should leave the baseline as it is;
-phase 5 gets its own multi-GPU table.
+phase 5 gets its own multi-GPU table. From phase 1.1 on, every phase
+runs with the padded vocabulary, so each later row's gain over the one
+before it is that phase's own.
 
 ---
 
@@ -777,7 +784,11 @@ to a multiple of 2). TP 4 pads it to a multiple of 4, 50,260. The two
 are added, and each rank gets `(12565, 256)`. The embedding is
 replicated, not split, and is padded the same way to `(50260, 256)`.
 Since padding starts from the saved size, the vocabulary never shrinks.
-At TP 1 it stays 50,258.
+At TP 1 it stays 50,258. These are the sizes with phase 1's padding
+(`make_vocab_size_divisible_by=1`). From
+[phase 1.1](#phase-11--padding-the-vocabulary) on, the loader pads to a
+multiple of 128 × TP by default, which is 50,304 at TP 1 and 50,688 at
+TP 4, the same way.
 
 **Grouped experts, EP 2 to EP 1.** The MoE test checkpoint has 4
 experts, 2 per EP rank, in `final_pp0_tp0_ep{0,1}.pt`. Each file's
@@ -933,6 +944,203 @@ GPUs at the same time:
 Every scenario agrees to within 2%, and peak memory is identical. The
 benchmark uses the `sdpa` backend, so the softmax change doesn't run in
 it. `python -m benchmarks.compare baseline phase1` gives every metric.
+
+---
+
+## Phase 1.1 — Padding the vocabulary
+
+At inference the vocabulary is now padded to a multiple of 128, so the
+LM head runs on the H100's own GEMM kernels. That makes the LM head 8×
+faster, and every scenario with a batch about 1.36× faster. The padding
+is invisible from outside: the real logits are bit-identical, and no
+padding token can be sampled.
+
+### The problem
+
+The LM head turns each position's hidden state into one logit per
+vocabulary token: `F.linear(x, W)` with `x` of `(M, d_model)` and `W` of
+`(vocab, d_model)`. In the baseline traces it is the most expensive
+single kernel, 32% of the GPU time of `decode_b8`, and it is the only
+GEMM that does not get Hopper's `nvjet` kernels. It runs on
+`cutlass_75_tensorop_bf16_s1688gemm_bf16_128x128_tn_align1`, a kernel
+for an older GPU generation that loads one element at a time (`align1`).
+
+The cause is the GPT-2 vocabulary, 50,257, an odd number. The logits are
+a `(M, 50257)` matrix, so each row starts at an address that is not a
+multiple of 16 bytes, and cuBLAS can only choose kernels that make no
+alignment assumption. Every other GEMM in the model has round dimensions
+(1024, 4096, …) and is unaffected.
+
+Phase 3 will compute logits only for each request's last token, but that
+leaves this problem in place. A decode step will still multiply
+`(batch, 1024)` by `(1024, 50257)`, the biggest GEMM of the step.
+
+### Measured
+
+[`tools/bench_lm_head.py`](tools/bench_lm_head.py) times the LM head's
+GEMM alone, at the same `d_model` (1024, `medium`) and dtype (bf16), for
+four vocabulary sizes. They are the unpadded one, what TP 2 already pads
+to, a multiple of 8, and a multiple of 128. It also records the kernel
+cuBLAS picks:
+
+```bash
+python -m tools.bench_lm_head                 # medium
+python -m tools.bench_lm_head --d-model 256   # small
+```
+
+| Rows `M` | 50,257 (µs) | 50,258 (µs) | 50,264 (µs) | 50,304 (µs) | 50,304 vs 50,257 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 42.3 | 42.4 | 41.0 | 41.2 | 1.03× |
+| 8 | 140.0 | 49.3 | 41.6 | 41.8 | 3.35× |
+| 32 | 146.0 | 50.6 | 43.4 | 43.3 | 3.37× |
+| 64 | 136.1 | 54.3 | 44.9 | 44.7 | 3.04× |
+| 512 | 564.6 | 208.3 | 81.0 | 82.5 | 6.84× |
+| 2048 | 2,208 | 821.0 | 324.9 | 322.3 | 6.85× |
+| 18432 | 19,550 | 7,203 | 3,095 | 3,004 | 6.51× |
+
+| Vocabulary | Alignment of a logits row | Kernel cuBLAS picks (2 ≤ `M`) |
+| --- | --- | --- |
+| 50,257 | 1 element (odd) | `cutlass_75_…_align1`: an sm75 kernel, scalar loads |
+| 50,258 | 2 elements | `cutlass_80_…_align2`: sm80, still narrow loads |
+| 50,264 | 8 elements (16 bytes) | `nvjet_sm90_…`: Hopper |
+| 50,304 | 128 elements | `nvjet_sm90_…`: Hopper |
+
+* **Rows 8 to 64** are a decode step once phase 3 lands (one row per
+  request). The LM head gets 3.0 to 3.4× faster.
+* **512 rows or more** are a prefill, or `generate()`'s recompute. It
+  gets 6.4 to 6.9× faster.
+* **One row** is a matrix-vector product. cuBLAS uses a GEMV kernel at
+  50,257 and `nvjet` once padded, and both are limited by reading the
+  weight, so they take the same time.
+* **TP's padding is not enough.** At TP 2 the vocabulary is already
+  padded to 50,258, which is even but not a multiple of 8. That gets an
+  sm80 kernel that is 2.4 to 2.7× slower than 50,304. The test
+  checkpoints and the target model all have 50,258 rows.
+* **What matters is a multiple of 8**, which 50,264 already reaches.
+  128 is Megatron's default (`--make-vocab-size-divisible-by 128`) and
+  keeps each TP shard aligned for any TP size. 50,304 is also slightly
+  faster than 50,264 at the largest sizes.
+* **`small`** (`d_model` 256) shows the same pattern: 2.9× at 32 rows,
+  5.4× at 18,432.
+
+### The fix
+
+Pad at inference only. Training, its checkpoints and chapter 9's
+comparisons are unchanged.
+
+* `padded_vocab_size(vocab, tp, divisible_by)` (`model/config.py`) rounds
+  up to a multiple of `divisible_by × TP`. Existing callers pass no third
+  argument and get exactly the old result.
+* `inference_config` and `load_model` take
+  `make_vocab_size_divisible_by=128` and pad the vocabulary with it. The
+  loader already adds zero rows when the target layout pads more than
+  the checkpoint (phase 1), so nothing else in loading changed. Pass 1
+  to load exactly as phase 1 did.
+* `Transformer.generate()` takes `vocab_size`, the tokenizer's, and drops
+  the logits above it before sampling.
+
+Dropping them is required, not a tidy-up. A padding row of the LM head
+is all zeros, so its logit is exactly 0. A real token's logit is often
+negative, so under greedy decoding a padding token could win, and with
+sampling it would always get some probability. The phase 3–4 sampler
+will apply the same rule: only logits below `info.vocab_size` exist. The
+same was already true of TP's padding, but there it was rarely more than
+a row or two.
+
+The cost is a few rows. At TP 1, 50,257 becomes 50,304: 47 rows, 0.09%
+of the vocabulary. At TP 4 the multiple is 512, so phase 1's TP 4
+example now pads to 50,688 instead of 50,260: 430 zero rows over the
+checkpoint's 50,258, or 0.9%.
+
+The benchmark pads as inference does: `benchmarks.bench` takes
+`--make-vocab-size-divisible-by`, which defaults to 128, and records the
+vocabulary size in its results. `--make-vocab-size-divisible-by 1`
+reproduces the baseline.
+
+### Checks
+
+**The real logits do not change.** The target model,
+`checkpoints/small_packed/final`, saved with 50,258 rows, was loaded
+padded (50,304 rows) and unpadded on one GPU. Its logits for the 50,258
+real tokens were compared on a fixed batch of 4 × 256 tokens:
+
+| | Padded vs unpadded, real vocabulary (relative max error) |
+| --- | --- |
+| fp32 | 0 |
+| bf16 | 0 |
+
+The match is bit-for-bit, not just within tolerance: each logit is the
+same dot product, done by a different kernel, with the same rounding.
+The 46 padding logits are exactly 0, and greedy generation from
+" The history of the city" gives the same 40 tokens.
+
+**Every layout still loads.** The full checkpoint matrix
+(`tools/check_checkpoint_matrix.sh`) now runs with the padding on, which
+is the default. The trained layouts are padded too, so the references
+were recomputed. Every line of its output is the same as in phase 1:
+all 13 loads pass with the same fp32 and bf16 errors, and all four
+negative controls fail with the same errors.
+
+**The unpadded path is unchanged.** The new code with
+`--make-vocab-size-divisible-by 1` (`phase1_1_unpadded`) matches the
+baseline to within 2% on every scenario.
+
+### Where the time went
+
+`decode_b8` traced again ([`benchmarks/traces/`](benchmarks/traces/)),
+GPU time by NVTX range against the baseline trace:
+
+| Range | Baseline (ms) | Phase 1.1 (ms) | Share now |
+| --- | --- | --- | --- |
+| `lm-head` | 639.7 | 78.3 (8.2× faster) | 5.5% |
+| `mlp` | 504.5 | 504.6 | 35.3% |
+| `rope` | 444.1 | 445.3 | 31.1% |
+| `qkv-proj` | 149.7 | 149.2 | 10.4% |
+| `sdpa` | 94.5 | 94.2 | 6.6% |
+| `out-proj` | 85.1 | 85.1 | 5.9% |
+| All kernels | 1,991.7 | 1,431.4 | |
+
+Only the LM head moved. It now runs on `nvjet_sm90` kernels, a
+different tile shape for each sequence length. The largest costs are
+now the MLPs and RoPE. RoPE at 31% is the next obvious target, though
+not one of this chapter's phases.
+
+### Benchmark
+
+Against the baseline (full tables: `python -m benchmarks.compare
+baseline phase1_1_unpadded phase1_1`):
+
+| Scenario | Baseline | Phase 1.1 |
+| --- | --- | --- |
+| `prefill_p128` TTFT | 8.5 ms | 8.4 ms (0.98×) |
+| `prefill_p2048` TTFT | 10.4 ms | 8.4 ms (0.81×) |
+| `prefill_b8_p1024` TTFT | 28.8 ms | 21.1 ms (0.73×) |
+| `decode_b1` TPOT | 7.47 ms | 7.41 ms (0.99×) |
+| `decode_b8` TPOT | 16.30 ms | 11.95 ms (0.73×) |
+| `decode_b32` TPOT | 60.56 ms | 44.42 ms (0.73×) |
+| `decode_b32` output tokens/s | 529 | 721 (1.36×) |
+| `variable` makespan | 60.7 s | 44.7 s (0.74×) |
+| `variable` TTFT mean | 22.6 s | 16.7 s (0.74×) |
+| `shared_prefix` TTFT mean | 8.3 s | 6.1 s (0.73×) |
+
+Peak memory is unchanged everywhere.
+
+* **Batched work is 1.36× faster** (makespan 0.73–0.74×), which is what
+  the trace predicts. The LM head was 32% of the GPU time and is now
+  about 4% of the old total, so the step takes 1 − 0.28 = 0.72 of the
+  time.
+* **Single-request prefill is about 8.4 ms at every length.** It was
+  8.5 to 10.4 ms. All of the GPU work now finishes within the host's
+  time to launch the forward, so these steps are host-bound
+  ([point 3](#where-the-time-goes)).
+* **`decode_b1` doesn't move.** It was already host-bound, with the GPU
+  busy 31% of the time.
+
+The first run of the single-request scenarios shared the node with an
+nsys trace and two other benchmarks. The unpadded control was 20%
+slower than the baseline there, with identical kernels, which means
+CPU contention. Those six scenarios were re-run alone, and the results
+files say so.
 
 ---
 

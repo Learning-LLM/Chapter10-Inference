@@ -37,7 +37,7 @@ from typing import Callable
 
 import torch
 
-from model.config import TransformerConfig
+from model.config import TransformerConfig, padded_vocab_size
 from model.nvtx import nvtx_range
 from model.transformer import Transformer
 
@@ -141,7 +141,7 @@ def run_baseline(model: Transformer, scenario: Scenario, prompts: list[torch.Ten
             input_ids = torch.stack(rows).to(device, non_blocking=True)
             step_events.clear()
             with nvtx_range(f"static batch {start // bs} B={len(indices)} P={longest} O={new_tokens}"):
-                model.generate(input_ids, max_new_tokens=new_tokens, temperature=1.0)
+                model.generate(input_ids, max_new_tokens=new_tokens, temperature=1.0, vocab_size=GPT2_VOCAB)
             # Token k is ready when forward k + 1 is launched, the last at the end.
             pending.append((indices, step_events[1:] + [EventClock.record()]))
         torch.cuda.synchronize()
@@ -213,9 +213,10 @@ def summarize(timings: list[RequestTiming], wall_seconds: float) -> dict:
 # --------------------------------------------------------------------------- #
 
 
-def build_model(preset: str, dtype: torch.dtype, attention_backend: str, max_seq_len: int) -> Transformer:
+def build_model(preset: str, dtype: torch.dtype, attention_backend: str, max_seq_len: int,
+                vocab_divisible_by: int = 1) -> Transformer:
     config = TransformerConfig(
-        vocab_size=GPT2_VOCAB,
+        vocab_size=padded_vocab_size(GPT2_VOCAB, 1, vocab_divisible_by),
         max_seq_len=max_seq_len,
         dropout=0.0,
         attention_backend=attention_backend,
@@ -301,12 +302,15 @@ def main() -> None:
     parser.add_argument("--attention-backend", default="sdpa", choices=["math", "sdpa"])
     parser.add_argument("--max-seq-len", type=int, default=4096)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--make-vocab-size-divisible-by", type=int, default=128,
+                        help="pad the vocabulary as inference does (phase 1.1); 1 is the unpadded baseline")
     parser.add_argument("--profile", action="store_true",
                         help="bracket the first measured run with cudaProfilerStart/Stop (for nsys); do not save")
     args = parser.parse_args()
 
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
-    model = build_model(args.model, dtype, args.attention_backend, args.max_seq_len)
+    model = build_model(args.model, dtype, args.attention_backend, args.max_seq_len,
+                        args.make_vocab_size_divisible_by)
     for name in args.scenarios:
         if SCENARIOS[name].max_total_length > args.max_seq_len:
             raise ValueError(f"{name} needs max_seq_len >= {SCENARIOS[name].max_total_length}")
@@ -328,7 +332,8 @@ def main() -> None:
         "engine": args.engine,
         "model": {"preset": args.model, **MODEL_PRESETS[args.model],
                   "parameters": model.num_parameters(), "dtype": args.dtype,
-                  "attention_backend": args.attention_backend, "max_seq_len": args.max_seq_len},
+                  "attention_backend": args.attention_backend, "max_seq_len": args.max_seq_len,
+                  "vocab_size": model.config.vocab_size},
         "environment": _environment(),
         "results": results,
     }
