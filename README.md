@@ -89,7 +89,7 @@ phase will do, how it will be checked, and which numbers it should move.
 | [0](#phase-0--kernel-feasibility) | A probe of flash-attention's paged-KV kernels: block sizes, mask alignment, scattered block tables | | ✅ done |
 | [1](#phase-1--checkpoints-and-model-loading) | Checkpoints that carry their config; a loader that rebuilds and casts the model; an `inference_context` argument through the model | nothing (checked) | ✅ done |
 | [1.1](#phase-11--padding-the-vocabulary) | The vocabulary padded to a multiple of 128 at inference, so the LM head gets Hopper GEMM kernels | everything with a batch: ~1.36× | ✅ done |
-| [2](#phase-2--the-block-allocator-and-the-dynamic-context) | The KV block allocator and the dynamic context's bookkeeping: request slots, per-token metadata, pause / resume / evict | nothing (CPU only) | planned |
+| [2](#phase-2--the-block-allocator-and-the-dynamic-context) | The KV block allocator and the dynamic context's bookkeeping: request slots, per-token metadata, pause / resume / evict | nothing (CPU only; ~175 µs of host time per step) | ✅ done |
 | [3](#phase-3--paged-attention) | Paged attention: write K/V into the cache, attend with flash-attention or a PyTorch reference; last-token logits | decode TPOT, throughput | planned |
 | [4](#phase-4--the-engine-in-flight-batching) | The engine and the text-generation controller: scheduling, sampling, termination; a generation CLI | mixed-length makespan, TTFT | planned |
 | [5](#phase-5--parallelism) | TP, SP, PP and DP replicas; MoE at EP = 1 | multi-GPU throughput | planned |
@@ -224,10 +224,12 @@ way; [phase 0](#phase-0--kernel-feasibility) checked it.
 The cache can run out of blocks while requests are generating. A request
 that needs a new block when none is free is **paused**: it keeps its
 blocks but sits out the next steps. Paused requests are **resumed** last
-in, first out when blocks free up. If paused requests hold more blocks
-than the pool can spare, the newest are **evicted**: their blocks are
-released, and they go back to the waiting queue to be prefilled again
-from their prompt plus what they have generated.
+in, first out when blocks free up. Paused requests may keep only a
+budget of blocks across steps (none by default). Beyond it the newest
+are **evicted**: their blocks are released, and they go back to the
+front of the waiting queue to be prefilled again from their prompt plus
+what they have generated. [Phase 2](#phase-2--the-block-allocator-and-the-dynamic-context)
+spells out the exact rules.
 
 ### Parallelism
 
@@ -1146,17 +1148,286 @@ files say so.
 
 ## Phase 2 — The block allocator and the dynamic context
 
-*Planned.* `inference/kv_block_allocator.py` and the bookkeeping half of
-`inference/dynamic_context.py`: the KV memory buffer and its dummy block,
-request slots, the per-token tensors, admission against the token,
-request and block budgets, and pause, resume and evict, all on the CPU
-with one copy to the GPU per step.
+Everything an engine needs to know about its requests, on the CPU, with
+no model yet. The context hands out KV blocks, keeps one row per request,
+lays out each step's flat token row, builds the attention metadata, and
+copies all of it to the GPU in one transfer. Phase 3 makes attention read
+and write the cache through it, and phase 4 drives it from an engine.
 
-**Check:** a randomized driver adds, steps and finishes requests against a
-tiny pool and checks invariants after every step: every block is free or
-owned by exactly one request, block counts match the lengths, the slots
-are `[paused | active | free]`, and the per-token tensors agree with the
-per-request ones. No GPU work changes, so there is no benchmark.
+### What changed
+
+| File | What it holds | Megatron |
+| --- | --- | --- |
+| `inference/config.py` | `InferenceConfig`: block size, cache budget or block count, paused budget, `max_requests`, `max_tokens`, `max_sequence_length` | `InferenceConfig` (the context's fields) |
+| `inference/request.py` | `DynamicInferenceRequest`: prompt, budget, generated tokens; what to prefill after an eviction | `DynamicInferenceRequest` |
+| `inference/kv_block_allocator.py` | `KVBlockAllocator`: the free-block stack, the dummy block, `paused_limit` | `contexts/kv_block_allocator.py` |
+| `inference/dynamic_context.py` | `DynamicInferenceContext`: the cache, request slots, token row, admission, update, pause / resume / evict, attention metadata, the GPU view | `contexts/dynamic_context.py`, `contexts/gpu_view.py` |
+| `tools/check_dynamic_context.py` | The randomized checker, below | |
+| `tools/bench_context.py` | Host time of the bookkeeping per step | |
+
+**Sizing.** One block holds K and V for `block_size_tokens` tokens in
+every layer of this pipeline stage, for this rank's heads:
+`2 × layers × block_size × heads / TP × d_head × dtype bytes`, 24 MiB for
+`medium` in bf16 at 256 tokens. The block count is the cache budget over
+that, or `num_blocks` directly. Under PP the stages take the minimum, so
+every stage pauses and evicts the same requests. The pool's last block is
+the dummy. `max_requests` defaults to one per usable block, rounded down
+to a multiple of 4 and of TP; `max_tokens` to 16,384. The cache is
+`memory_buffer: (2, layers, blocks, block_size, heads / TP, d_head)`, so
+`memory_buffer[0, layer]` is the `(blocks, block_size, heads, d_head)`
+key cache flash-attention takes.
+
+**The CPU state and the GPU view.** Per-request tensors (`request_*`)
+live on the CPU only. What the forward reads is laid out in one pinned
+byte buffer:
+
+* the token row: `token_to_input_ids`, `_pos_ids`, `_block_idx`,
+  `_local_position_within_kv_block`, `_request_idx`,
+  `_position_in_request`;
+* the active requests' query lengths, cached lengths and prefill flags,
+  staged so that row `i` is active request `i`;
+* the last-token index of each request;
+* the attention metadata: query and KV lengths, their cumulative sums,
+  and the block table.
+
+`ctx.gpu_view` has the same fields at the same offsets in a GPU buffer, so
+`transfer_bookkeeping_to_gpu` is one `copy_`: about 600 KB at `medium`'s
+sizes. The copy is asynchronous from pinned memory. That makes the pinned
+buffer unsafe to rewrite until the copy has run, so the context records
+an event and every method that writes the buffer waits on it first.
+Megatron's non-async path makes the copy blocking instead.
+
+**One step.** The engine calls the context in this order:
+
+1. `check_availability(req)` returns three flags: a free slot, room for
+   the prompt in this step's token budget, and blocks for it. A slot
+   counts as free only when nothing is paused.
+2. `add_request(req)` takes `ceil(prompt / block_size)` blocks, fills the
+   next slot, and appends the prompt to the token row. Its tokens get
+   positions `0…P−1`, block `blocks[pos // block_size]` and offset
+   `pos % block_size`. Errors are split by whether waiting can help:
+   - **transient:** no slot, no room in this step, or no blocks now;
+   - **permanent:** the request is longer than `max_sequence_length`, its
+     full length needs more blocks than the pool has, or its prompt is
+     longer than `max_tokens` (phase 7's chunked prefill lifts the last).
+3. `initialize_attention_state()` pads the row and builds the metadata,
+   then makes the single copy.
+   - A decode-only step pads to `min(max_tokens, max_requests,
+     round_up_64(T))`, and every padding token is a padding request with
+     no queries and no keys.
+   - A mixed step pads its tokens to a multiple of 64 and its requests to
+     a multiple of 4. Both multiples are also divisible by TP, for
+     sequence parallelism.
+   - Padding tokens write into the dummy block. Block-table entries past
+     a request's blocks point at the dummy too, because the kernels read
+     whole rows.
+   - `max_seqlen_q` is at least 2 in a mixed step, for the `varlen`
+     kernel.
+4. The forward, in phase 3. `current_input_and_position_ids()` gives
+   `(1, padded_T)` ids from the GPU view, and `last_token_logits(logits)`
+   picks one row per request at `cumsum(query_lengths) − 1`.
+5. `update_requests(mask, tokens)`, with one entry per active request in
+   logit order. It does Megatron's steps in Megatron's order:
+   1. prefill becomes decode;
+   2. if nothing is left, release everything;
+   3. the paused requests' pending tokens are put in front of the new
+      ones, so tokens are indexed by slot;
+   4. finished requests' blocks are released, and their slots are
+      refilled from the right of the active range;
+   5. active requests whose last block is full move left, into the paused
+      range;
+   6. resume what fits, evict what exceeds the paused budget, resume
+      again;
+   7. the active requests advance (`cached += query_length`,
+      `query_length = 1`), and the next row gets one decode token each,
+      written at the request's last block and `cached % block_size`.
+
+   The update returns the ids of requests still paused and of requests
+   evicted.
+
+**Pause, resume, evict: the rules.**
+
+* **When a request pauses:** a request pauses when its last block is
+  full. That means the offset of its last cached token is
+  `block_size − 1`, so its next token needs a new block. A paused request
+  sits out the step and keeps its blocks. Its sampled token waits in
+  `paused_tokens`, and its cached length is not advanced until it
+  resumes.
+* **Resuming:** paused requests resume from the right of the paused
+  range, last in first out. A request resumes only if a block and an
+  active slot are free for it, and on resuming it gets its new block,
+  which becomes its last block.
+* **The paused budget:** `paused_limit` blocks may stay with paused
+  requests across a step. The context keeps the longest left prefix of
+  the paused range that fits the budget. Every request to the right of
+  that prefix must resume now or be evicted, and the context evicts the
+  shortest right-most run whose released blocks let the rest resume.
+* **The default budget is 0,** which means nothing stays paused across a
+  step. A request that can't get a block is evicted on the spot.
+  "Pausing" then only means waiting for blocks that other requests free in
+  the same update.
+* **Eviction:** an evicted request loses its blocks. The engine puts it at
+  the front of the waiting queue, and when it is admitted again its
+  prompt plus everything it has generated is prefilled. That rebuilds
+  exactly the cache it lost (`DynamicInferenceRequest.prefill_tokens`).
+* **Why the budget stops at `pool_size − 2`:** if every active request
+  pauses, the paused requests then hold more blocks than the budget
+  allows. Evicting some of them always frees a block, so at least one
+  request is active after every update. The context asserts this.
+
+**What is not here:**
+
+* the K/V writes and attention (phase 3);
+* sampling parameters per request (phase 4);
+* CUDA-graph shapes (phase 6);
+* chunked prefill (phase 7);
+* block hashes and reference counts (phase 8);
+* Megatron's paths for speculative decoding, MTP, Mamba, its async
+  scheduler (which prepares step `n + 1` while step `n` runs), and KV
+  offload, all out of scope.
+
+### Same as Megatron, and different
+
+The allocator, the slot layout, the order of `update_requests`, the
+pause / resume / evict policy, the padding rules and the coalesced H2D
+buffer follow Megatron step for step, down to the names. The differences:
+
+* **Permanent overflow errors are separate from transient ones.**
+  `ContextOverflowError.is_transient` is False when no amount of waiting
+  helps. Without that, a request whose full length is more than the pool
+  holds would be admitted, evicted and re-admitted forever.
+* **The H2D copy is asynchronous, guarded by an event,** rather than
+  blocking.
+* **The ids `update_requests` returns as still paused exclude the evicted
+  ones.** Megatron's list can contain requests it has also evicted.
+* **The buffer layout is generated, not written out.** `_CoalescedBuffer`
+  lays out named fields at 8-byte-aligned offsets, so the CPU and GPU
+  layouts can't drift apart. Megatron keeps them in step by hand, in two
+  files.
+* **No sampling metadata in the buffer yet**, and the last-token indices
+  are one `cumsum` over the active query lengths. That is the same
+  result: decode requests have one token each and come first.
+
+**Megatron admits nothing while a request is paused, and in this phase
+that rule never changes anything.** A request is left paused only if
+resume could not place it. Every paused request needs exactly one block,
+so either no block is free, and a new prompt needs at least one, or every
+slot is taken. Either way admission is already impossible. The rule
+starts to matter in phase 8: a prompt whose blocks are all in the prefix
+cache needs no new block, and could otherwise jump ahead of the paused
+requests. The checker's first draft had a negative control that broke
+this rule, and no seed could catch it, which is how this came to light.
+That control was replaced.
+
+### Checks
+
+`python -m tools.check_dynamic_context [--device cuda]` plays the engine
+with no model. It runs six scenarios over 100 seeds each, with requests
+arriving at random steps, random prompt and output lengths, and EOS
+from a hash. Two things stand in for the model:
+
+* **A tag cache in place of the forward.** Every token of the step
+  writes `(request id, position, input token)` at its `(block, offset)`,
+  padding included, reading only `ctx.gpu_view`. Then every active request
+  reads its whole history back through the block table and must find its
+  own tags in order. That catches four kinds of bug at once:
+  - a wrong or stale block id;
+  - a wrong offset or input;
+  - padding landing in a real block;
+  - a block reused while still owned.
+* **Outputs known in advance.** The sampled token is a hash of
+  `(request id, length)`. Every request must produce exactly the output
+  computed without the context, however often it was paused or evicted.
+
+After every admission phase, every attention-state build and every
+update, the checker also checks these invariants:
+
+* **Blocks:** every usable block is free or owned exactly once, and the
+  dummy is never owned.
+* **Per request:** block counts, last block and last offset agree with
+  the length. A paused request's last block is full.
+* **Slot layout:** slots are `[paused | active | free]`, and active slots
+  are decode first, then prefill.
+* **The token row:** every token's slot, position, block, offset and input
+  id agree with the per-request tensors.
+* **Attention metadata:** the lengths, cumulative lengths, block table,
+  padding and `max_seqlen` values are right.
+* **The GPU view** is a byte-for-byte copy of the CPU buffer.
+* **The paused budget:** paused requests keep at most `paused_limit`
+  blocks across a step.
+
+All held, on CPU and with the CUDA copy (identical counts):
+
+| Scenario | Block size | Usable blocks | Paused budget | Steps | Admissions | Block crossings | Kept paused | Evictions | Peak blocks |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `roomy` | 4 | 199 | 0 | 6,182 | 4,000 | 8,980 | 0 | 0 | 59 |
+| `block1` | 1 | 39 | 0 | 5,741 | 3,467 | 16,181 | 0 | 467 | 39 |
+| `tight` | 4 | 13 | 0 | 9,614 | 5,512 | 7,143 | 0 | 1,512 | 13 |
+| `tight-retain` | 4 | 13 | 6 | 9,827 | 4,823 | 7,143 | 1,709 | 823 | 13 |
+| `odd-retain` | 3 | 21 | 12 | 13,566 | 5,224 | 12,084 | 2,101 | 1,224 | 21 |
+| `big-blocks` | 16 | 6 | 2 | 8,181 | 3,114 | 1,221 | 416 | 114 | 6 |
+
+Each scenario's columns mean:
+
+* **Admissions** count re-admissions after an eviction.
+* **Block crossings** are continuing requests whose last block was full.
+* **Kept paused** counts requests still paused when an update returned.
+* **Peak blocks** is the most owned at once.
+
+In `block1` every decode token needs a new block, so every request
+pauses and resumes at every step. The tight scenarios run the pool dry
+and evict. The `retain` scenarios keep up to five or six requests paused
+across steps.
+
+**Negative controls.** `--break NAME` plants a bug. Every one is caught
+twice: by the invariants, and with `--end-to-end-only` (invariants off)
+by the tag cache, the outputs or the context's own assertion alone:
+
+| Planted bug | Caught by the invariants | Caught end to end |
+| --- | --- | --- |
+| `leak`: finished requests' blocks never released | blocks neither free nor owned | the pool runs dry, nothing can be active |
+| `late-pause`: a full block not noticed | 4 blocks for 17 tokens | position 12 overwritten by position 16 |
+| `stale-last-block`: resume adds a block but keeps writing the old one | last block ≠ the row's last | position 12 overwritten by position 16 |
+| `padding-in-block-0` | padding not in the dummy | a request's block 0 holds a padding tag |
+| `dummy-allocatable`: the dummy handed out | a request owns block 199, the dummy | padding overwrites a request's token |
+| `tokens-not-moved`: moving a slot leaves its token | input 0 ≠ 243 | the cache holds token 0 where 243 was |
+| `offset-not-advanced`: a resumed request's length not advanced | cached length off by one | 12 of 13 tokens cached |
+| `no-evict`: overflow kept paused | 35 blocks kept, budget 0 | every request paused, none active |
+
+### Host cost
+
+There is no GPU work to benchmark yet. The engine will run this
+bookkeeping before every forward, and the forward is
+[host-bound](#where-the-time-goes), so the CPU time is the number that
+matters. `python -m tools.bench_context` measures it on `medium`'s cache
+layout with 256-token blocks, on the H100 node's CPU:
+
+| Decode batch | `update_requests` (µs) | `initialize_attention_state` (µs) | Total (µs) |
+| --- | --- | --- | --- |
+| 1 | 72 | 105 | 177 |
+| 8 | 71 | 105 | 176 |
+| 32 | 72 | 106 | 177 |
+| 64 | 68 | 100 | 168 |
+
+| Admitted | `add_request` × N (µs) | `initialize_attention_state` (µs) |
+| --- | --- | --- |
+| 1 × 2,048 tokens | 99 | 154 |
+| 8 × 256 tokens | 590 | 155 |
+| 32 × 64 tokens | 2,251 | 157 |
+
+* **A decode step costs about 175 µs, whatever the batch.** The profiler
+  counts 103 ATen calls in `update_requests` and 162 in
+  `initialize_attention_state`, including views and nested calls. That is
+  about 0.7 µs per call, and the work per element is nothing. That is 2.4% of `decode_b1`'s 7.4 ms step today. It will
+  matter more once CUDA graphs (phase 6) shrink the launch time.
+* **Admission costs about 70 µs per request.** The profiler puts most of
+  it in scalar writes into the per-request tensors (`select` and `copy_`).
+  One such write costs 2.1 µs through torch and 0.06 µs through a NumPy
+  view of the same memory. That fix waits until the engine's
+  trace shows where the step's host time actually goes.
+
+Phase 2 changes nothing the benchmark runs, so its row in
+[Performance by phase](#performance-by-phase) stays empty.
 
 ---
 
