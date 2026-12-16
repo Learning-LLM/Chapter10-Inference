@@ -17,7 +17,8 @@ from .tp_layers import SequenceParallelLayerNorm
 
 
 class TransformerBlock(nn.Module):
-    def __init__(self, config: TransformerConfig, *, is_moe: bool = False) -> None:
+    def __init__(self, config: TransformerConfig, *, is_moe: bool = False, layer_number: int = 0) -> None:
+        """``layer_number``: the block's index on this pipeline stage."""
         super().__init__()
         self.norm1 = SequenceParallelLayerNorm(config.d_model)
         self.attn = MultiHeadAttention(
@@ -27,6 +28,7 @@ class TransformerBlock(nn.Module):
             context_parallel_size=config.context_parallel_size,
             cp_comm_type=config.cp_comm_type,
             attention_backend=config.attention_backend,
+            layer_number=layer_number,
         )
         self.norm2 = SequenceParallelLayerNorm(config.d_model)
         # The MoE layer is a drop-in replacement for the dense MLP: same input

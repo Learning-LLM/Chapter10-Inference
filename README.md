@@ -90,7 +90,7 @@ phase will do, how it will be checked, and which numbers it should move.
 | [1](#phase-1--checkpoints-and-model-loading) | Checkpoints that carry their config; a loader that rebuilds and casts the model; an `inference_context` argument through the model | nothing (checked) | ✅ done |
 | [1.1](#phase-11--padding-the-vocabulary) | The vocabulary padded to a multiple of 128 at inference, so the LM head gets Hopper GEMM kernels | everything with a batch: ~1.36× | ✅ done |
 | [2](#phase-2--the-block-allocator-and-the-dynamic-context) | The KV block allocator and the dynamic context's bookkeeping: request slots, per-token metadata, pause / resume / evict | nothing (CPU only; ~175 µs of host time per step) | ✅ done |
-| [3](#phase-3--paged-attention) | Paged attention: write K/V into the cache, attend with flash-attention or a PyTorch reference; last-token logits | decode TPOT, throughput | planned |
+| [3](#phase-3--paged-attention) | Paged attention: write K/V into the cache, attend with flash-attention or a PyTorch reference; last-token logits | decode TPOT at batch 32: 0.19×; throughput up to 5× | ✅ done |
 | [4](#phase-4--the-engine-in-flight-batching) | The engine and the text-generation controller: scheduling, sampling, termination; a generation CLI | mixed-length makespan, TTFT | planned |
 | [5](#phase-5--parallelism) | TP, SP, PP and DP replicas; MoE at EP = 1 | multi-GPU throughput | planned |
 | [6](#phase-6--decode-cuda-graphs) | CUDA graphs for decode-only steps | decode TPOT | planned |
@@ -616,7 +616,7 @@ baseline. The full tables come from `python -m benchmarks.compare`.
 | Baseline | 10.4 | 7.47 | 60.56 | 529 | 60.7 | 22.6 | 8.3 |
 | 1 — checkpoints, `inference_context` | 10.5 (1.02×) | 7.40 (0.99×) | 60.53 (1.00×) | 529 (1.00×) | 60.7 (1.00×) | 22.6 (1.00×) | 8.3 (1.00×) |
 | 1.1 — vocabulary padded to 128 | 8.4 (0.81×) | 7.41 (0.99×) | 44.42 (0.73×) | 721 (1.36×) | 44.7 (0.74×) | 16.7 (0.74×) | 6.1 (0.73×) |
-| 3 — paged attention | | | | | | | |
+| 3 — paged attention, last-token logits | 9.2 (0.89×) | 8.62 (1.15×) | 8.46 (0.14×) | 3,672 (6.94×) | 8.7 (0.14×) | 3.3 (0.15×) | 1.7 (0.20×) |
 | 4 — in-flight batching | | | | | | | |
 | 6 — decode CUDA graphs | | | | | | | |
 | 7 — chunked prefill | | | | | | | |
@@ -1433,22 +1433,426 @@ Phase 2 changes nothing the benchmark runs, so its row in
 
 ## Phase 3 — Paged attention
 
-*Planned.* `inference/paged_attention.py`: each attention layer writes the
-step's K/V into the cache, then attends through the block table, with
-flash-attention (`varlen` for mixed steps, `with_kvcache` for decode-only
-ones) or the PyTorch reference. RoPE at each token's position; logits for
-the last token of each request only.
+The model now runs a dynamic-batching step. Given a
+`DynamicInferenceContext`, every attention layer writes the step's keys
+and values into the paged cache and attends through the block table, and
+the LM head runs on one row per request. Decode stops recomputing: a
+step processes one token per request. A small greedy driver,
+`inference/paged_generate.py`, runs the context's step loop until phase 4
+brings the engine.
 
-**Check:** greedy generation through the cache against `generate()` in
-fp32, token for token and logit for logit, for one request, a batch of
-mixed lengths, and a pool small enough to force pausing and eviction. bf16
-errors against the fp32 reference. Negative controls: positions not
-reset per request, a top-left causal mask, the K/V write skipped, the
-block table off by one, padding written into a real block.
+### What changed
 
-**Benchmark:** a static batch on the paged cache (`--engine paged_static`),
-with and without last-token logits, so the cache and the LM head show
-separately.
+| File | What it holds | Megatron |
+| --- | --- | --- |
+| `inference/paged_attention.py` | `attention(ctx, layer, q, scale)`: the flash backend (decode-only and mixed steps) and the PyTorch reference | `attention.py`'s `flash_decode_and_prefill` |
+| `inference/dynamic_context.py` | `append_key_value_cache`, `key_value_cache`, the per-token cache slot, the backend choice | `append_key_value_cache`, `key_value_cache` |
+| `inference/config.py` | `attention_backend` (`auto`, `flash`, `torch`), `materialize_only_last_token_logits` | the same two settings |
+| `model/attention.py` | `_inference_forward`: projections, RoPE at each token's position, K/V write, paged attention, out-projection | `SelfAttention.forward` with a context |
+| `model/transformer.py` | positions from the context; `last_token_logits` before the final norm and LM head | `GPTModel` with `materialize_only_last_token_logits` |
+| `model/transformer_block.py` | the layer's index on this stage, for the cache | `layer_number` |
+| `inference/paged_generate.py` | greedy generation through the context: admit, step, update, re-queue the evicted | the engine's step loop, reduced |
+| `tools/check_paged_attention.py` | the checker, below | |
+| `benchmarks/bench.py` | `--engine paged_static` and `paged_static_full_logits` | |
+
+**One layer, one step.** The input is the flat row
+`(1, padded_tokens, d_model)` from `current_input_and_position_ids()`.
+
+1. **RoPE.** `q`, `k` and `v` are viewed as `(tokens, heads, d_head)`.
+   RoPE uses each token's position in its own request
+   (`token_to_pos_ids`), so a decode token of a 700-token request is
+   rotated by 700, next to a prompt token rotated by 3. The model computes
+   `cos` and `sin` once per step with `RotaryEmbedding.at(position_ids)`,
+   as phase 1 set up.
+2. **The K/V write.** Every token of the padded row is written, so
+   padding goes into the dummy block and needs no masking.
+   `initialize_attention_state` turns each token's block and offset into
+   one flat slot, `block × block_size + offset`, on the CPU, and
+   `append_key_value_cache` does one `index_copy_` each for K and V
+   into the layer's cache, viewed as `(blocks × block_size, heads, d_head)`.
+   [The K/V write, in detail](#the-kv-write-in-detail) walks through it.
+3. **Attention**, by `ctx.attention_backend`:
+   - **flash, decode-only step:** `flash_attn_with_kvcache` with
+     `q (requests, 1, heads, d_head)`, the cached lengths and the block
+     table.
+   - **flash, step with prefill:** the paged `varlen` kernel with
+     cumulative query and KV lengths and the block table. Its causal mask
+     is aligned bottom-right (phase 0): query `i` of a request sees keys
+     `0 … kv_len − q_len + i`.
+   - **torch:** for each request, gather its keys through the block
+     table, then masked attention with the softmax in fp32. Any dtype and
+     any block size; one launch group per request, so it is for checks.
+   - **Both:** the rows past the real tokens are zeroed, so padding
+     carries no NaN into the rest of the step.
+4. **Out-projection** over `(1, tokens, heads × d_head)`, as before.
+
+`auto` picks flash on CUDA in bf16 or fp16, with blocks a multiple of 256
+tokens and `flash_attn` importable, and the reference otherwise. Asking
+for `flash` where it cannot run is an error.
+
+**Last-token logits.** With `materialize_only_last_token_logits` (the
+default), the model picks each request's last hidden state
+(`ctx.last_token_logits`) before the final norm and the LM head, after the
+sequence-parallel gather when SP is on, and returns `(1, requests, vocab)`.
+Without it, the LM head runs on every token and the caller picks the rows.
+
+**The driver.** `paged_generate(model, ctx, prompts, n)` is the step loop:
+
+1. admit requests first in, first out while they fit;
+2. `initialize_attention_state`, forward, argmax over the real vocabulary
+   (or forced tokens, for comparisons);
+3. `update_requests`;
+4. put evicted requests back at the front of the queue.
+
+It is greedy, with no EOS and no sampling. Phase 4 replaces it with the
+engine and the text-generation controller.
+
+### The K/V write, in detail
+
+**The cache and what a block holds.** The cache is one tensor, allocated
+once:
+
+```
+memory_buffer: (2,       layers, pool_size, block_size, heads / TP, d_head)
+                K or V
+```
+
+* `pool_size` is the number of blocks, the last of which is the dummy;
+* `block_size` is the number of tokens per block (256 with flash).
+
+One block id names `block_size` token slots in every layer's K and V
+cache. On `medium` in bf16 that is
+`2 × 24 × 256 × 16 × 64 × 2 bytes = 24 MiB`.
+
+A block belongs to one request at a time. Offset `o` of a request's
+`k`-th block holds its token `k × block_size + o`. Blocks never hold two
+requests' tokens. A request's last block is usually part empty: a
+300-token request holds 512 slots. That is the waste paging accepts.
+When a request finishes or is evicted, its blocks go back to the free
+stack, stale contents and all. Nothing reads them until a new owner has
+written them, because attention reads each request only up to its length.
+The dummy block takes every step's padding and belongs to no one.
+Phase 8 will let several requests share full, read-only blocks of a
+common prefix.
+
+**`key_value_cache(layer)`** returns `memory_buffer[0, layer]` and
+`memory_buffer[1, layer]`. Each is a `(pool_size, block_size, heads,
+d_head)` view of the whole pool, with no copy. Which blocks belong to
+which request is the block table's business: the kernel reads request
+`i`'s key `j` at block `block_table[i, j // block_size]`, offset
+`j % block_size`, and stops at the request's KV length.
+
+**`key` and `value` are the whole step, not one request.** The forward has
+no batch dimension: its input is the flat row `(1, padded_tokens,
+d_model)`. That row holds decode tokens first, one per decoding request,
+then prefill tokens, then padding to a multiple of 64. So the layer's
+`key` and `value` are `(padded_tokens, heads / TP, d_head)`: every token
+of the step, from every request, after RoPE. Each must go to its own
+request's block, at its own offset.
+
+**`token_to_kv_slot`: where each token goes.** The context knows every
+token's block and offset when it builds the row:
+
+* `add_request`: prompt token `p` goes to `blocks[p // block_size]`, at
+  offset `p % block_size`.
+* `update_requests`: a decode token goes to the request's last block, at
+  offset `cached_length % block_size`.
+* padding goes to the dummy block, at offset 0.
+
+`initialize_attention_state` folds the two into one number per token, on
+the CPU:
+
+```python
+torch.add(
+    self.token_to_local_position_within_kv_block[:padded_tokens],   # offset
+    self.token_to_block_idx[:padded_tokens],                        # block
+    alpha=self.block_size_tokens,
+    out=v.token_to_kv_slot[:padded_tokens],
+)
+```
+
+`torch.add(a, b, alpha=k, out=c)` writes `a + k × b` into `c`, so this is
+`slot = offset + block_size × block` for every token. It allocates
+nothing: the output is the `token_to_kv_slot` field of the pinned
+buffer. It goes to the GPU in the step's single H2D copy, and the layers
+read `gpu_view.token_to_kv_slot`. It is computed once per step: all
+layers write the same tokens to the same slots, each in its own cache.
+
+**The flattened view.** At allocation the context also keeps
+
+```python
+self._memory_buffer_slots = self.memory_buffer.flatten(2, 3)
+# (2, layers, pool_size, block_size, H, D) → (2, layers, pool_size × block_size, H, D)
+```
+
+That is the same memory with block and offset merged into one slot
+index: slot `s` is block `s // block_size`, offset `s % block_size`. The
+write is then one `index_copy_` per K and V, which puts row `t` of `key`
+in row `slots[t]` of the layer's cache:
+
+```python
+slots = self.gpu_view.token_to_kv_slot[:n]
+self._memory_buffer_slots[0, layer_number].index_copy_(0, slots, key[:n])
+self._memory_buffer_slots[1, layer_number].index_copy_(0, slots, value[:n])
+```
+
+**An example.** Take 4-token blocks and a pool of 5, with block 4 the
+dummy. One step has three requests:
+
+* A is decoding position 6 and owns blocks `[3, 0]`;
+* B is decoding position 3 and owns `[2]`;
+* C is new, with a 3-token prompt in block `[1]`.
+
+That is 5 tokens, padded to 8 here (the real code pads to 64):
+
+| Row `t` | Token | Block | Offset | `token_to_kv_slot[t]` |
+| --- | --- | --- | --- | --- |
+| 0 | A, position 6 | 0 | 2 | 2 + 4 × 0 = 2 |
+| 1 | B, position 3 | 2 | 3 | 3 + 4 × 2 = 11 |
+| 2–4 | C, positions 0–2 | 1 | 0–2 | 4, 5, 6 |
+| 5–7 | padding | 4 (dummy) | 0 | 16 |
+
+`key` is `(8, H, D)`. The write puts `key[0]` in slot 2, `key[1]` in
+slot 11, `key[2:5]` in slots 4–6, and all three padding rows in slot 16.
+Which padding row wins is undefined, and it does not matter: the dummy is
+never read.
+
+After the write, every request's whole history is in its blocks. A's
+block table row `[3, 0]` with length 7 now includes the token just
+written at slot 2, so its query attends to itself, as causal attention
+requires. Writing before attending also means a prompt's tokens find each
+other in the cache, so prefill and decode take the same path.
+
+**Why one flat slot, not Megatron's two indices.** Megatron writes with
+`memory_buffer[0, layer, blocks, offsets] = key`, and the result is the
+same. But that advanced-indexing assignment costs 19 µs of host time per
+layer for K and V together. Two `index_copy_` calls on a precomputed slot
+cost 9.5 µs. The forward is host-bound, so that matters: it saves
+0.2 ms per step on `medium`.
+
+### Same as Megatron, and different
+
+The flow is Megatron's:
+
+* the K/V write before attention, through per-token cache indices;
+* `key_value_cache(layer)` handing the kernels the
+  `(blocks, block_size, heads, d_head)` caches;
+* `flash_attn_with_kvcache` for decode-only steps and the paged `varlen`
+  kernel otherwise;
+* the last-token selection before the output layer, after the SP gather.
+
+The differences:
+
+* **The K/V write is one `index_copy_` on a flat slot.** Megatron indexes
+  the cache with `(block, offset)` pairs:
+  `memory_buffer[0, layer, blocks, offsets] = key`. That advanced-indexing
+  assignment costs 19 µs of host time per layer for K and V together,
+  against 9.5 µs for two `index_copy_` calls. The slot is computed once
+  per step on the CPU and travels in the same H2D copy as the rest.
+* **The mixed-step kernel is called without its Python wrapper.**
+  `flash_attn_varlen_func` in flash-attn 2.7.4 goes through an autograd
+  function and a `torch.library` custom op. Measured on the 2,048-token
+  prefill, that costs 38 µs of host time per call against 9 µs for
+  `flash_attn_gpu.varlen_fwd`, the same kernel. Over 24 layers that is
+  0.7 ms per step. The positional signature is 2.7.4's, which phase 0
+  pins. The decode kernel's wrapper already calls the extension directly.
+* **There is a PyTorch reference backend.** It runs in fp32 and at any
+  block size, which is what makes the exact checks below possible: flash
+  needs bf16 and 256-token blocks.
+* **Padding rows are zeroed after attention.** Flash leaves them
+  unwritten, and the reference divides by zero keys.
+* **Megatron's optional fast paths are left out:**
+  - **Fused RoPE.** Megatron can rotate `q` and `k` in one FlashInfer
+    kernel (`use_flashinfer_fused_rope`), reading positions from the
+    token row. Here RoPE is the model's own, a dozen small ops per layer,
+    so the fp32 checks compare the same math as training. It is the
+    largest host cost per layer, at 117 µs in the `decode_b8` trace. Phase 6's
+    CUDA graphs remove that cost for decode, and a fused kernel is the
+    natural next step for prefill.
+  - **A Triton K/V-append kernel.** `triton_append_key_value_cache`
+    writes K and V in one launch and skips padding. Here two `index_copy_`
+    calls on the flat slot cost about 35 µs per layer, a difference CUDA
+    graphs make negligible.
+  - **FlashInfer elsewhere.** Megatron also uses FlashInfer for top-k and
+    top-p sampling and for quantized MoE kernels; its attention still
+    goes through flash-attn, as ours does. Phase 4 samples in plain
+    PyTorch, and the chapter has no quantized MoE.
+  - **MLA (multi-latent attention, DeepSeek-V2/V3).** Megatron can cache
+    a compressed latent per token (`cache_mla_latent`) instead of K and V
+    per head. Prefill decompresses it, and decode folds the up-projections
+    into the query and output projections. That shrinks the cache several
+    times, but it is a model architecture: our model is standard
+    multi-head attention.
+
+### Checks
+
+`python -m tools.check_paged_attention` uses the trained
+`checkpoints/small_packed/final`: 4 layers, `d_model` 256, 8 heads. The
+reference is the cache-free forward over `prompt + tokens[:-1]`, whose
+logits at positions `P − 1` onward are the ones the cache must reproduce.
+For fp32 run `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`, so cuBLAS does not use
+TF32.
+
+**fp32, PyTorch backend: greedy generation, compared logit for logit.**
+The error is the largest absolute logit difference over the largest
+reference logit, across every generated position. Each case must give the
+same tokens and an error at most 2e-5.
+
+| Case | Block | Usable blocks | Steps | Decode-only | Kept paused | Evictions | Tokens | Relative max logit error |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| one request | 16 | 63 | 60 | 59 | 0 | 0 | same | 9.0e-07 |
+| mixed batch, 4 slots | 16 | 255 | 75 | 71 | 0 | 0 | same | 1.1e-06 |
+| tight pool | 8 | 29 | 220 | 215 | 0 | 6 | same | 1.9e-06 |
+| tight pool, paused budget | 8 | 29 | 196 | 191 | 1 | 6 | same | 1.9e-06 |
+| long requests | 16 | 255 | 260 | 258 | 0 | 0 | same | 1.2e-06 |
+| blocks of 1 token | 1 | 119 | 46 | 44 | 0 | 2 | same | 1.5e-06 |
+| full logits | 16 | 255 | 75 | 71 | 0 | 0 | same | 1.1e-06 |
+
+* **The mixed batch** has seven prompts of 1 to 333 tokens, so a block
+  boundary falls inside and at the edge of prompts, and four slots, so
+  requests wait and join a batch that is already decoding.
+* **The tight pools** use short prompts and long outputs, so the pool
+  runs dry partway through decode. A first draft with long prompts never
+  evicted, because admission simply waited for room.
+* **Evicted requests come back with their prompt and output prefilled**
+  and still match the reference exactly. That checks re-prefill as well
+  as the cache.
+* **Blocks of 1 token** make every decode step cross a block boundary.
+
+**bf16, block size 256, flash and the reference, teacher-forced with the
+fp32 run's tokens.** Errors are against the fp32 reference. Each paged
+error must be within 4× of the cache-free bf16 forward's own error, and
+every logit must be finite:
+
+| Workload | Steps (decode-only) | Evictions | Cache-free bf16 | Paged, flash | Paged, PyTorch | Flash vs PyTorch |
+| --- | --- | --- | --- | --- | --- | --- |
+| mixed batch, 4 slots | 75 (71) | 0 | 9.9e-03 | 1.0e-02 | 1.6e-02 | 1.2e-02 |
+| long requests, 3 blocks | 512 (507) | 4 | 1.6e-02 | 1.5e-02 | 1.9e-02 | 1.6e-02 |
+
+The paged flash path is as accurate as the cache-free bf16 forward. The
+reference is a little worse, because it casts its fp32 probabilities to
+bf16 before multiplying by V, as the model's `math` path does.
+
+**Negative controls.** Each plants one bug in the fp32 mixed batch,
+teacher-forced so the error is measured on the same tokens. Each must
+exceed 1e-2:
+
+| Planted bug | Relative max logit error | Caught |
+| --- | --- | --- |
+| positions not reset per request (the row's index used as the position) | 6.0e-01 | yes |
+| top-left causal mask | 1.2e+00 | yes |
+| K/V write skipped | 9.1e-01 | yes |
+| block table off by one | 1.1e+00 | yes |
+| padding written into a real block | 3.4e-01 | yes |
+
+The phase 2 checker (`tools/check_dynamic_context`) still holds every
+invariant with the new slot field.
+
+### Benchmark
+
+```bash
+python -m benchmarks.bench --label phase3 --engine paged_static
+python -m benchmarks.bench --label phase3_full_logits --engine paged_static_full_logits
+python -m benchmarks.compare phase1_1 phase3 phase3_full_logits
+```
+
+`paged_static` keeps the baseline's static groups, so only the cache and
+the last-token logits change. A group is prefilled in one step. Then each
+request decodes one token per step, reading its earlier tokens from the
+cache, and leaves the batch when it is done. Nothing joins until the whole
+group has finished; that is phase 4's in-flight batching. The cache has 256-token
+blocks, enough for the largest group at full length, and is allocated in
+the warmup run. Ratios are against phase 1.1:
+
+| Scenario | TTFT mean (ms) | TPOT mean (ms) | Output tok/s | Makespan (s) | Peak mem (GB) |
+| --- | --- | --- | --- | --- | --- |
+| `prefill_p128` | 9.5 (1.13×) | – | 106 | 0.009 | 0.84 |
+| `prefill_p2048` | 9.2 (1.10×) | – | 109 | 0.009 | 1.21 |
+| `prefill_b8_p1024` | 22.0 (1.04×) | – | 364 | 0.022 | 2.30 |
+| `decode_b1` | 9–14 | 8.62 (1.16×) | 115 (0.85×) | 1.11 | 1.27 |
+| `decode_b8` | 12–17 | 8.52 (0.71×) | 932 (1.40×) | 1.10 | 1.93 |
+| `decode_b32` | 41.1 (1.02×) | 8.46 (0.19×) | 3,672 (5.10×) | 1.12 | 4.47 |
+| `variable` | 3,316 (0.20×) | 8.49 (0.20×) | 1,159 (5.13×) | 8.71 (0.19×) | 3.45 |
+| `shared_prefix` | 1,658 (0.27×) | 8.49 (0.27×) | 1,189 (3.71×) | 4.35 (0.27×) | 3.81 |
+
+* **Decode is flat at about 8.5 ms per token from batch 1 to batch 32.**
+  The baseline section predicted the host-bound floor at about 8 ms, and
+  `decode_b32` reaching about 4,000 tokens/s. It reaches 3,672, against
+  721 in phase 1.1 and 529 in the baseline. In the `decode_b8` trace a
+  step runs 679 kernels with 2.4 ms of GPU work, against 11.2 ms in
+  phase 1.1's trace. The GPU is busy 18% of the time: from here on the
+  host is the limit.
+* **`variable` and `shared_prefix` are 5× and 3.7× faster,** still with
+  static groups. Each group now takes about 256 steps of 8.5 ms instead of
+  about 256 of 42 ms, so the later groups' TTFT shrinks by the same
+  factor. Phase 4 removes the groups.
+* **`decode_b1` is 1.2 ms per token slower** (8.62 against 7.41 ms). With
+  one request there was no recompute to remove, so only the new costs
+  show:
+  - the context's bookkeeping, about 0.2 ms per step (phase 2);
+  - the token read back to the host every step, which leaves the GPU
+    idle while the host does that bookkeeping and starts the next
+    forward;
+  - about 3 more kernels and 25 µs more host time per layer for the K/V
+    write and the paged kernel (`attention` 382 against 358 µs a layer in
+    the traces).
+
+  Phase 6's decode CUDA graphs replace the forward's launches with one,
+  and that is the fix for all three.
+* **Prefill is 0.8–1.1 ms slower** (9.2 against 8.4 ms at 2,048 tokens).
+  The forward's host time is 7.9 ms against 7.2 ms for the cache-free
+  forward. On top of that come about 0.3 ms of `add_request` and
+  `initialize_attention_state` and the readback. Prefill has no recompute
+  to save, and its host floor is the same.
+* **Peak memory grows by 0.4–1.7 GB.** The cache has blocks for the
+  largest group at full length, 24 MiB each: 97 blocks (2.3 GB) for
+  `decode_b32`, partly offset by the recompute's activations, which are
+  gone. For `decode_b1` the cache is only 4 blocks (0.1 GB) of the
+  0.42 GB increase; the rest is not yet accounted for.
+* **TTFT of the decode scenarios moves by several milliseconds from run to
+  run** (13.7 and 9.2 ms for the same `decode_b1`), so the table shows a
+  range. It is one first step per request, averaged over three repeats,
+  and one slow step shifts it.
+
+**With and without last-token logits.** Running the LM head on every
+token of the step changes the times by less than the noise: prefill
+TTFT 9.2–9.5 against 9.2 ms, and decode TPOT the same within 0.05 ms.
+The step is host-bound, and the LM head is one GEMM either way. It
+changes memory:
+
+| Scenario | Last-token logits (GB) | Full logits (GB) |
+| --- | --- | --- |
+| `prefill_p2048` | 1.21 | 1.36 |
+| `prefill_b8_p1024` | 2.30 | 2.91 |
+| `decode_b32` | 4.47 | 5.69 |
+| `shared_prefix` | 3.81 | 4.62 |
+
+The full logits of an 8 × 1,024-token prefill are
+`8,192 × 50,304 × 2 bytes` = 0.8 GB, for eight rows that are used. With
+larger step budgets (phase 4 packs many prompts into one step) this is
+what would run out of memory first.
+
+### Where the time went
+
+The first version of this phase prefilled 2,048 tokens in 16.7 ms, twice
+phase 1.1's 8.4 ms, with only 6.9 ms of GPU work. Timing the pieces without
+the profiler found three host costs:
+
+| Cost | Before | After |
+| --- | --- | --- |
+| `model.eval()` on every `paged_generate` call: it walks every module | 0.6 ms per call | only when the model is training |
+| `flash_attn_varlen_func`'s wrapper | 38 µs per layer | 9 µs: `varlen_fwd` directly |
+| the K/V write by `(block, offset)` advanced indexing | 19 µs per layer | 9.5 µs: one `index_copy_` on a flat slot |
+
+The forward's host time went from 10.3 to 7.9 ms, and one call of
+`paged_generate` for a 2,048-token prompt from 12.3 to 9.4 ms. Traces of
+`decode_b8`, `prefill_p2048` and `variable` are in `benchmarks/traces/phase3_*`.
+In them, the paged prefill uses `flash_fwd_splitkv_kernel`: flash-attn 2
+runs every paged call through its split-KV kernel. At 1.5 ms it is 22% of
+the prefill's GPU time.
+
+Phase 3 row in [Performance by phase](#performance-by-phase): decode
+TPOT 0.19× at batch 32, `variable` 0.14× of the baseline's makespan.
 
 ---
 

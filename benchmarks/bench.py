@@ -157,8 +157,82 @@ def run_baseline(model: Transformer, scenario: Scenario, prompts: list[torch.Ten
     return timings  # type: ignore[return-value]
 
 
+PAGED_BLOCK_SIZE = 256
+
+
+def _paged_context(model: Transformer, scenario: Scenario, only_last_token_logits: bool):
+    """A context with blocks for the scenario's largest static batch at full length, kept on the model.
+
+    Built in the warmup run, so the cache allocation is never timed.
+    """
+    from inference.config import InferenceConfig
+    from inference.dynamic_context import DynamicInferenceContext
+
+    bs = scenario.static_batch_size
+    blocks = max(
+        sum(-(-(scenario.prompt_lengths[i] + scenario.output_lengths[i]) // PAGED_BLOCK_SIZE)
+            for i in range(start, min(start + bs, scenario.num_requests)))
+        for start in range(0, scenario.num_requests, bs)
+    )
+    key = (blocks, only_last_token_logits)
+    cache = model.__dict__.setdefault("_paged_contexts", {})
+    if key not in cache:
+        cache.clear()
+        torch.cuda.empty_cache()
+        config = InferenceConfig(
+            block_size_tokens=PAGED_BLOCK_SIZE,
+            num_blocks=blocks + 1,
+            max_requests=max(4, -(-bs // 4) * 4),
+            materialize_only_last_token_logits=only_last_token_logits,
+        )
+        cache[key] = DynamicInferenceContext(model.config, config, kv_dtype=next(model.parameters()).dtype)
+    return cache[key]
+
+
+def run_paged_static(model: Transformer, scenario: Scenario, prompts: list[torch.Tensor],
+                     only_last_token_logits: bool = True) -> list[RequestTiming]:
+    """Static batches, as the baseline groups them, through the paged KV cache (phase 3).
+
+    Each group is prefilled in one step, then decodes one token per request
+    per step, reading earlier tokens' K/V from the cache. A request leaves
+    the batch when it has its tokens, but nothing joins until the group is
+    done. Greedy, through ``inference.paged_generate``.
+    """
+    from inference.paged_generate import paged_generate
+
+    ctx = _paged_context(model, scenario, only_last_token_logits)
+    clock = EventClock()
+    token_events: list[list[torch.cuda.Event]] = [[] for _ in range(scenario.num_requests)]
+    bs = scenario.static_batch_size
+    for start in range(0, scenario.num_requests, bs):
+        indices = list(range(start, min(start + bs, scenario.num_requests)))
+
+        def on_tokens(ids: list[int]) -> None:
+            event = EventClock.record()
+            for i in ids:
+                token_events[indices[i]].append(event)
+
+        with nvtx_range(f"static batch {start // bs} B={len(indices)}"):
+            paged_generate(model, ctx, [prompts[i] for i in indices],
+                           [scenario.output_lengths[i] for i in indices],
+                           vocab_size=GPT2_VOCAB, on_tokens=on_tokens)
+    torch.cuda.synchronize()
+    return [
+        RequestTiming(scenario.prompt_lengths[i], scenario.output_lengths[i],
+                      [clock.seconds(e) for e in token_events[i]])
+        for i in range(scenario.num_requests)
+    ]
+
+
+def run_paged_static_full_logits(model, scenario, prompts) -> list[RequestTiming]:
+    """``paged_static`` with the LM head over every token of the step, not just the last ones."""
+    return run_paged_static(model, scenario, prompts, only_last_token_logits=False)
+
+
 ENGINES: dict[str, Callable[[Transformer, Scenario, list[torch.Tensor]], list[RequestTiming]]] = {
     "baseline": run_baseline,
+    "paged_static": run_paged_static,
+    "paged_static_full_logits": run_paged_static_full_logits,
 }
 
 

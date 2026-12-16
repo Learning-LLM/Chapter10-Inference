@@ -83,6 +83,7 @@ class Transformer(nn.Module):
                 TransformerBlock(
                     config,
                     is_moe=config.is_moe_layer(layer_offset + i),
+                    layer_number=i,
                 )
                 for i in range(config.num_layers_per_stage)
             ]
@@ -181,7 +182,12 @@ class Transformer(nn.Module):
 
         ``inference_context`` is an inference step (``inference/``): every
         attention layer reads and writes the KV cache through it. ``None`` is
-        training, and nothing changes.
+        training, and nothing changes. With a dynamic-batching context,
+        ``input_ids`` is the step's flat token row ``(1, padded_tokens)``
+        (``ctx.current_input_and_position_ids()``), each token is rotated by
+        its position in its own request, and, if the context materializes
+        only last-token logits, the result is ``(1, active_requests, vocab)``:
+        one row per request, its last token's.
         """
         batch, seq_len = input_ids.shape
         device = input_ids.device
@@ -210,7 +216,11 @@ class Transformer(nn.Module):
             x = self.input_tensor
 
         with nvtx_range("rotary+mask"):
-            if packed_seq_params is not None:
+            if inference_context is not None:
+                _, position_ids = inference_context.current_input_and_position_ids()
+                cos, sin = self.rotary.at(position_ids)
+                attn_mask = None
+            elif packed_seq_params is not None:
                 # This rank's tokens' positions: split with the tokens under CP.
                 cos, sin = self.rotary.at(packed_seq_params.position_ids)
                 attn_mask = None
@@ -261,6 +271,19 @@ class Transformer(nn.Module):
         if not self.post_process:
             # Hand the hidden state to the next pipeline stage.
             return x
+
+        if inference_context is not None and inference_context.materialize_only_last_token_logits:
+            # Megatron's materialize_only_last_token_logits: the norm and the
+            # LM head are per token, so select first and run them on one row
+            # per request instead of the whole padded row.
+            with nvtx_range("last-token-select"):
+                if self.config.sequence_parallel_enabled:
+                    x = gather_from_sequence_parallel_region(x)
+                x = inference_context.last_token_logits(x).unsqueeze(0)
+            with nvtx_range("final-norm"):
+                x = self.final_norm(x)
+            with nvtx_range("lm-head"):
+                return self.lm_head(x)
 
         with nvtx_range("final-norm"):
             x = self.final_norm(x)

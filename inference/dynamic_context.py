@@ -40,9 +40,12 @@ default); beyond that the newest are evicted, their blocks released, and
 the engine queues them to be prefilled again. New requests are admitted
 only when nothing is paused.
 
-Not here yet: the K/V writes and attention (phase 3), sampling metadata
-(phase 4), CUDA graphs (phase 6), chunked prefill (phase 7), prefix
-caching (phase 8).
+**The cache.** Each attention layer writes its step's K/V with
+``append_key_value_cache`` and attends through ``key_value_cache`` and the
+block table (``inference/paged_attention.py``).
+
+Not here yet: sampling metadata (phase 4), CUDA graphs (phase 6), chunked
+prefill (phase 7), prefix caching (phase 8).
 """
 
 from __future__ import annotations
@@ -203,9 +206,33 @@ class DynamicInferenceContext(BaseInferenceContext):
             raise ValueError(f"max_tokens ({self.max_tokens}) must be divisible by TP ({self.tp_size})")
         self.max_padded_tokens = self.round_up_tokens(self.max_tokens)
 
+        self.attention_backend = self._resolve_attention_backend(cfg.attention_backend)
+        self.materialize_only_last_token_logits = cfg.materialize_only_last_token_logits
+
         self._allocate_memory_buffer()
         self._allocate_bookkeeping()
         self.reset()
+
+    def _resolve_attention_backend(self, backend: str) -> str:
+        why_not_flash = None
+        if self.device.type != "cuda":
+            why_not_flash = "it runs on CUDA only"
+        elif self.kv_dtype not in (torch.bfloat16, torch.float16):
+            why_not_flash = f"it takes bf16 or fp16, not {self.kv_dtype}"
+        elif self.block_size_tokens % 256 != 0:
+            why_not_flash = f"its paged kernels need blocks of a multiple of 256 tokens, not {self.block_size_tokens}"
+        else:
+            try:
+                import flash_attn  # noqa: F401
+            except ImportError:
+                why_not_flash = "flash_attn is not installed"
+        if backend == "auto":
+            return "torch" if why_not_flash else "flash"
+        if backend == "flash" and why_not_flash:
+            raise ValueError(f"attention_backend='flash' cannot run here: {why_not_flash}")
+        if backend not in ("flash", "torch"):
+            raise ValueError(f"attention_backend must be 'auto', 'flash' or 'torch', got {backend!r}")
+        return backend
 
     # ------------------------------------------------------------------
     # Allocation
@@ -226,6 +253,9 @@ class DynamicInferenceContext(BaseInferenceContext):
             dtype=self.kv_dtype,
             device=self.device,
         )
+        # The same memory with each layer's blocks flattened to token slots,
+        # slot = block * block_size + offset: the K/V write is one index_copy_.
+        self._memory_buffer_slots = self.memory_buffer.flatten(2, 3)
 
     def _allocate_bookkeeping(self) -> None:
         R, B, N = self.max_requests, self.max_kv_block_count, self.max_padded_tokens
@@ -249,7 +279,10 @@ class DynamicInferenceContext(BaseInferenceContext):
                 ("token_to_pos_ids", torch.int64, (N,)),
                 ("token_to_block_idx", torch.int64, (N,)),
                 ("active_request_last_token_idxs", torch.int64, (R,)),
-                ("token_to_local_position_within_kv_block", torch.int32, (N,)),
+                # int64 like the block index: both index the cache together.
+                ("token_to_local_position_within_kv_block", torch.int64, (N,)),
+                # block * block_size + offset, built by initialize_attention_state.
+                ("token_to_kv_slot", torch.int64, (N,)),
                 ("token_to_request_idx", torch.int32, (N,)),
                 ("token_to_position_in_request", torch.int32, (N,)),
                 # Staged from the active slots: row i is active request i.
@@ -458,6 +491,13 @@ class DynamicInferenceContext(BaseInferenceContext):
         self.token_to_local_position_within_kv_block[pad] = 0
 
         v = self.cpu_view
+        torch.add(
+            self.token_to_local_position_within_kv_block[:padded_tokens],
+            self.token_to_block_idx[:padded_tokens],
+            alpha=self.block_size_tokens,
+            out=v.token_to_kv_slot[:padded_tokens],
+        )
+
         active = slice(self.paused_request_count, self.total_request_count)
         pad_r = slice(n, padded_requests)
         query_lengths = self.request_query_lengths[active]
@@ -523,13 +563,36 @@ class DynamicInferenceContext(BaseInferenceContext):
         )
 
     def last_token_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """``(1, padded_tokens, V)`` logits to ``(active_requests, V)``: each request's last token."""
+        """``(1, padded_tokens, X)`` to ``(active_requests, X)``: each request's last token.
+
+        ``X`` is the vocabulary for logits, or ``d_model`` for the hidden
+        states the model selects before its LM head.
+        """
         if logits.dim() != 3 or logits.size(0) != 1 or logits.size(1) != self.padded_active_token_count:
             raise ValueError(
                 f"logits {tuple(logits.shape)}: expected (1, {self.padded_active_token_count}, vocab)"
             )
         idxs = self.gpu_view.active_request_last_token_idxs[: self.active_request_count]
         return logits[0].index_select(0, idxs)
+
+    # ------------------------------------------------------------------
+    # The KV cache
+    # ------------------------------------------------------------------
+
+    def append_key_value_cache(self, layer_number: int, key: torch.Tensor, value: torch.Tensor) -> None:
+        """Write the step's ``(padded_tokens, heads, d_head)`` keys and values into the cache.
+
+        Every token of the padded row is written, padding into the dummy block.
+        ``layer_number`` is the layer's index on this pipeline stage.
+        """
+        n = self.padded_active_token_count
+        slots = self.gpu_view.token_to_kv_slot[:n]
+        self._memory_buffer_slots[0, layer_number].index_copy_(0, slots, key[:n])
+        self._memory_buffer_slots[1, layer_number].index_copy_(0, slots, value[:n])
+
+    def key_value_cache(self, layer_number: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer's ``(blocks, block_size, heads, d_head)`` key and value caches."""
+        return self.memory_buffer[0, layer_number], self.memory_buffer[1, layer_number]
 
     # ------------------------------------------------------------------
     # Moving request slots

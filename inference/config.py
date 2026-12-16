@@ -32,3 +32,9 @@ class InferenceConfig:
     max_tokens: int | None = None
     # Prompt plus output, per request. None: the model's max_seq_len.
     max_sequence_length: int | None = None
+    # "flash" (flash-attention's paged kernels: bf16 or fp16, blocks a
+    # multiple of 256), "torch" (the reference: any dtype, any block size),
+    # or "auto": flash where it can run.
+    attention_backend: str = "auto"
+    # Run the final norm and the LM head on each request's last token only.
+    materialize_only_last_token_logits: bool = True

@@ -33,8 +33,11 @@ class MultiHeadAttention(nn.Module):
         context_parallel_size: int = 1,
         cp_comm_type: str = "p2p",
         attention_backend: str = "math",
+        layer_number: int = 0,
     ) -> None:
         super().__init__()
+        # Index on this pipeline stage: the layer's slice of the KV cache.
+        self.layer_number = layer_number
         tp = mpu.get_tensor_model_parallel_world_size()
         if d_model % tp != 0 or num_heads % tp != 0:
             raise ValueError("d_model and num_heads must be divisible by TP world size")
@@ -91,7 +94,7 @@ class MultiHeadAttention(nn.Module):
     ) -> torch.Tensor:
         """Self-attention on ``x`` of shape ``(batch, seq, d_model)`` or a sequence shard."""
         if inference_context is not None:
-            raise NotImplementedError("attention against a KV cache arrives in phase 3")
+            return self._inference_forward(x, cos, sin, inference_context)
         if self.sequence_parallel:
             with nvtx_range("sp-all-gather"):
                 x = gather_from_sequence_parallel_region(x)
@@ -113,6 +116,42 @@ class MultiHeadAttention(nn.Module):
         # dropout stays on the default RNG to stay identical across the TP group.
         out = self.resid_dropout(out)
         return out
+
+    def _inference_forward(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, inference_context: BaseInferenceContext
+    ) -> torch.Tensor:
+        """One dynamic-batching step: ``x`` is the flat token row ``(1, padded_tokens, d_model)``.
+
+        Each token is rotated by its position in its own request (``cos`` and
+        ``sin`` are ``(1, 1, padded_tokens, d_head)``), its key and value are
+        written into the cache, then every request attends over its cached
+        keys (``inference/paged_attention.py``).
+        """
+        from inference import paged_attention
+
+        if not inference_context.is_dynamic_batching():
+            raise NotImplementedError("attention takes a dynamic-batching inference context only")
+        if self.sequence_parallel:
+            with nvtx_range("sp-all-gather"):
+                x = gather_from_sequence_parallel_region(x)
+        tokens = x.shape[1]
+        shape = (tokens, self.num_heads_per_partition, self.d_head)
+        with nvtx_range("qkv-proj"):
+            q = self.q_proj(x).view(shape)
+            k = self.k_proj(x).view(shape)
+            v = self.v_proj(x).view(shape)
+        with nvtx_range("rope"):
+            cos, sin = cos.view(tokens, 1, self.d_head), sin.view(tokens, 1, self.d_head)
+            q = apply_rotary_emb(q, cos, sin)
+            k = apply_rotary_emb(k, cos, sin)
+        with nvtx_range("kv-append"):
+            inference_context.append_key_value_cache(self.layer_number, k, v)
+        with nvtx_range("paged-attention"):
+            context = paged_attention.attention(
+                inference_context, self.layer_number, q, 1.0 / math.sqrt(self.d_head)
+            )
+        with nvtx_range("out-proj"):
+            return self.out_proj(context.view(1, tokens, self.num_heads_per_partition * self.d_head))
 
     def _core_attention(
         self,
